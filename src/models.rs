@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
 
 use crate::metadata::{build_metadata_client, VideoMetadata};
 
@@ -69,6 +69,11 @@ pub struct AppState {
     pub next_history_id: Arc<AtomicU64>,
     pub detailed_log_mode: Arc<AtomicBool>,
     pub metadata_client: reqwest::Client,
+    /// Serializes history file writes so a newer snapshot can never be
+    /// overwritten by an older one racing it.
+    pub history_save_lock: Arc<Mutex<()>>,
+    /// Bounds concurrent metadata fetches (shared by single + batch enrich).
+    pub metadata_semaphore: Arc<Semaphore>,
     pub history_path: Option<PathBuf>,
     pub log_dir: Option<PathBuf>,
     pub allowed_domains: Vec<String>,
@@ -97,6 +102,8 @@ impl AppState {
             next_history_id: Arc::new(AtomicU64::new(1)),
             detailed_log_mode: Arc::new(AtomicBool::new(detailed_log_mode)),
             metadata_client: build_metadata_client(),
+            history_save_lock: Arc::new(Mutex::new(())),
+            metadata_semaphore: Arc::new(Semaphore::new(4)),
             history_path: None,
             log_dir: None,
             allowed_domains: Vec::new(),

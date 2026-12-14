@@ -33,7 +33,9 @@ cargo build --release
 
 ## 設定ファイル（`config.json`）
 
-実行ファイルと同じディレクトリに `config.json` を配置します（初回起動時に自動生成されます）。`--config <パス>` で任意の設定ファイルパスも指定可能です。
+実行ファイルと同じディレクトリに `config.json` を配置します（初回起動時に自動生成されます）。`--config <パス>` で任意の設定ファイルパスも指定可能です。リポジトリの `config.example.json` を `config.json` としてコピーして使うこともできます。
+
+`browser_command` にはブラウザの実行ファイルパスを指定します。スペースを含むパスは引用符で囲めますし、引数付き（例: `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default`）でも指定できます。
 
 ```json
 {
@@ -57,3 +59,7 @@ cargo build --release
   "detailed_log_mode": true
 }
 ```
+
+## ライセンス
+
+MIT License（`LICENSE` を参照）
