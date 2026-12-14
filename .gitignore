@@ -1,0 +1,3 @@
+/target/
+playback_history.json
+*.json.tmp

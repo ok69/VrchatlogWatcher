@@ -1,0 +1,352 @@
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use regex::Regex;
+use url::Url;
+
+/// Outcome of VRChat attempting to play a video URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackOutcome {
+    Succeeded,
+    Failed,
+}
+
+/// Inspects a VRChat log line to determine if video playback succeeded or failed.
+pub fn detect_playback_outcome(line: &str) -> Option<PlaybackOutcome> {
+    // Ignore benign AVPro startup warnings that do not represent a playback failure.
+    if line.contains("[AVProVideo] No MediaReference specified")
+        || line.contains("[AVProVideo] No file path specified")
+    {
+        return None;
+    }
+
+    // Failure indicators across VRChat yt-dlp, AVProVideo, ProTV, and iwaSync3.
+    if (line.contains("yt-dlp")
+        && line.contains("NativeProcess.HasExited: process exited with code ")
+        && !line.contains("process exited with code 0,"))
+        || line.contains("[Video Playback] ERROR:")
+        || line.contains("[AVProVideo] Error: Loading failed")
+        || line.contains("Video Error: PlayerError")
+        || line.contains("_TvVideoPlayerError")
+        || line.contains("There was a `PlayerError` error in the video.")
+        || line.contains("Emit event of video error")
+    {
+        return Some(PlaybackOutcome::Failed);
+    }
+
+    // Success indicators across AVProVideo, ProTV, iwaSync3, and yt-dlp URL resolution.
+    if line.contains("[AVProVideo] Using playback path:")
+        || (line.contains("TVManager")
+            && (line.contains("Media starting playing.")
+                || line.contains("_TvMediaReady")
+                || line.contains("_TvPlay")
+                || line.contains("Now Playing:")))
+        || (line.contains("iwaSync3")
+            && (line.contains("The video has started playing.")
+                || line.contains("The video is ready.")
+                || line.contains("Emit event of video start.")
+                || line.contains("Emit event of video ready.")))
+    {
+        return Some(PlaybackOutcome::Succeeded);
+    }
+
+    // VRChat logs `[Video Playback] URL '<orig>' resolved to '<resolved>'`.
+    // When yt-dlp fails, <orig> == <resolved>; when it succeeds for YouTube/HLS, they differ.
+    if let Some(rest) = line.split("[Video Playback] URL '").nth(1) {
+        if let Some((orig, after_orig)) = rest.split_once("' resolved to '") {
+            if let Some((resolved, _)) = after_orig.split_once('\'') {
+                if !orig.is_empty() && !resolved.is_empty() && orig != resolved {
+                    return Some(PlaybackOutcome::Succeeded);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Extracts and validates video URLs from VRChat log lines.
+pub struct UrlExtractor {
+    pattern: Regex,
+}
+
+impl UrlExtractor {
+    /// Compiles the VRChat log URL extraction regex.
+    pub fn new() -> Self {
+        let pattern = Regex::new(
+            r#"(?:\[AVProVideo\]\s+Opening\s+|\[Video Playback\]\s+(?:Attempting to resolve|Resolving)\s+URL\s+['"]?)(https?://[^\s'"]+)"#,
+        )
+        .expect("VRChat URL regex must be valid");
+        Self { pattern }
+    }
+
+    /// Extracts the first matching video URL from a single log line, trimming trailing punctuation.
+    pub fn extract(&self, line: &str) -> Option<String> {
+        let caps = self.pattern.captures(line)?;
+        let raw = caps.get(1)?.as_str();
+        let cleaned = trim_trailing_punctuation(raw);
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned.to_string())
+        }
+    }
+}
+
+impl Default for UrlExtractor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn trim_trailing_punctuation(mut s: &str) -> &str {
+    loop {
+        let before = s;
+        s = s.trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '\'' | '"' | '>' | ',' | ';' | '.' | ']')
+        });
+        if s.ends_with(')') {
+            let opens = s.bytes().filter(|&b| b == b'(').count();
+            let closes = s.bytes().filter(|&b| b == b')').count();
+            if closes > opens {
+                s = &s[..s.len() - 1];
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+/// Reason a candidate URL was rejected by security validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RejectReason {
+    InvalidUrl(String),
+    DisallowedScheme(String),
+    MissingHost,
+    DomainNotAllowed(String),
+}
+
+impl std::fmt::Display for RejectReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidUrl(err) => write!(f, "invalid URL: {err}"),
+            Self::DisallowedScheme(scheme) => write!(f, "disallowed scheme '{scheme}'"),
+            Self::MissingHost => write!(f, "URL has no host"),
+            Self::DomainNotAllowed(host) => write!(f, "domain '{host}' is not in allowed_domains"),
+        }
+    }
+}
+
+/// Validates protocol (`http`/`https` only) and checks against `allowed_domains`.
+///
+/// When `allowed_domains` is empty, all HTTP/HTTPS domains are permitted.
+pub fn validate_url(raw_url: &str, allowed_domains: &[String]) -> Result<String, RejectReason> {
+    let parsed = Url::parse(raw_url).map_err(|e| RejectReason::InvalidUrl(e.to_string()))?;
+
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(RejectReason::DisallowedScheme(scheme.to_string()));
+    }
+
+    let host = parsed
+        .host_str()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .ok_or(RejectReason::MissingHost)?;
+
+    if !allowed_domains.is_empty() {
+        let allowed = allowed_domains.iter().any(|entry| {
+            let domain = entry
+                .trim()
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if domain.is_empty() {
+                return false;
+            }
+            host == domain || host.ends_with(&format!(".{domain}"))
+        });
+
+        if !allowed {
+            return Err(RejectReason::DomainNotAllowed(host));
+        }
+    }
+
+    Ok(parsed.to_string())
+}
+
+/// Memory-backed URL debouncer preventing duplicate browser triggers within `cooldown`.
+pub struct UrlDebouncer {
+    cooldown: Duration,
+    recent: HashMap<String, Instant>,
+}
+
+impl UrlDebouncer {
+    pub fn new(cooldown: Duration) -> Self {
+        Self {
+            cooldown,
+            recent: HashMap::new(),
+        }
+    }
+
+    /// Returns `true` if `url` should be opened now (and records `now`), or `false` if debounced.
+    pub fn check_and_record(&mut self, url: &str, now: Instant) -> bool {
+        if self.cooldown.is_zero() {
+            return true;
+        }
+
+        if let Some(&last_seen) = self.recent.get(url) {
+            if now.saturating_duration_since(last_seen) < self.cooldown {
+                return false;
+            }
+        }
+
+        if self.recent.len() >= 256 {
+            let cooldown = self.cooldown;
+            self.recent
+                .retain(|_, ts| now.saturating_duration_since(*ts) < cooldown);
+        }
+
+        self.recent.insert(url.to_string(), now);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_urls_from_supported_vrchat_log_patterns() {
+        let extractor = UrlExtractor::new();
+
+        assert_eq!(
+            extractor.extract("2026.12.14 20:30:00 Log        -  [AVProVideo] Opening https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string())
+        );
+
+        assert_eq!(
+            extractor.extract("[Video Playback] Attempting to resolve URL 'https://youtu.be/dQw4w9WgXcQ?t=42'"),
+            Some("https://youtu.be/dQw4w9WgXcQ?t=42".to_string())
+        );
+
+        assert_eq!(
+            extractor.extract("[Video Playback] Resolving URL 'https://www.nicovideo.jp/watch/sm9'"),
+            Some("https://www.nicovideo.jp/watch/sm9".to_string())
+        );
+
+        assert_eq!(
+            extractor.extract("[AVProVideo] Opening https://tver.jp/episodes/ep12345,"),
+            Some("https://tver.jp/episodes/ep12345".to_string())
+        );
+
+        assert_eq!(
+            extractor.extract("2026.12.14 20:30:00 Log - Unrelated line with https://youtube.com"),
+            None
+        );
+    }
+
+    #[test]
+    fn validates_scheme_and_domain_whitelist_securely() {
+        let whitelist = vec!["youtube.com".to_string(), "youtu.be".to_string()];
+
+        assert!(validate_url("https://youtube.com/watch?v=1", &whitelist).is_ok());
+        assert!(validate_url("https://www.youtube.com/watch?v=1", &whitelist).is_ok());
+        assert!(validate_url("https://m.youtube.com/watch?v=1", &whitelist).is_ok());
+        assert!(validate_url("http://youtu.be/abc", &whitelist).is_ok());
+
+        // Lookalike / suffix spoofing must be rejected
+        assert!(matches!(
+            validate_url("https://notyoutube.com/watch?v=1", &whitelist),
+            Err(RejectReason::DomainNotAllowed(_))
+        ));
+        assert!(matches!(
+            validate_url("https://youtube.com.evil.example/watch?v=1", &whitelist),
+            Err(RejectReason::DomainNotAllowed(_))
+        ));
+
+        // Disallowed schemes must be rejected even with empty whitelist
+        assert!(matches!(
+            validate_url("file:///C:/Windows/System32/cmd.exe", &[]),
+            Err(RejectReason::DisallowedScheme(_))
+        ));
+        assert!(matches!(
+            validate_url("javascript:alert(1)", &[]),
+            Err(RejectReason::DisallowedScheme(_))
+        ));
+
+        // Empty whitelist allows any valid HTTP/HTTPS domain
+        assert!(validate_url("https://example.org/video.mp4", &[]).is_ok());
+    }
+
+    #[test]
+    fn debouncer_suppresses_duplicates_within_cooldown() {
+        let mut debouncer = UrlDebouncer::new(Duration::from_secs(15));
+        let t0 = Instant::now();
+
+        assert!(debouncer.check_and_record("https://youtu.be/abc", t0));
+        assert!(!debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(5)));
+        assert!(debouncer.check_and_record("https://youtu.be/xyz", t0 + Duration::from_secs(5)));
+        assert!(debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn detects_playback_success_and_failure_from_vrchat_logs() {
+        assert_eq!(
+            detect_playback_outcome(
+                "2026.12.14 23:14:05 Debug - [AVProVideo] Using playback path: MF-MediaEngine-Hardware (1920x1080@0.00)"
+            ),
+            Some(PlaybackOutcome::Succeeded)
+        );
+        assert_eq!(
+            detect_playback_outcome(
+                "2026.12.14 23:14:05 Debug - [TVManager (UdonVR - ProTV Frontend)] Media starting playing."
+            ),
+            Some(PlaybackOutcome::Succeeded)
+        );
+        assert_eq!(
+            detect_playback_outcome(
+                "2026.12.13 20:37:05 Debug - [iwaSync3] The video has started playing."
+            ),
+            Some(PlaybackOutcome::Succeeded)
+        );
+        assert_eq!(
+            detect_playback_outcome(
+                "2026.12.14 23:13:53 Debug - [Video Playback] URL 'https://www.youtube.com/live/abc' resolved to 'https://manifest.googlevideo.com/api/manifest/index.m3u8'"
+            ),
+            Some(PlaybackOutcome::Succeeded)
+        );
+        // Same URL means yt-dlp fell back without resolving stream -> not treated as success
+        assert_eq!(
+            detect_playback_outcome(
+                "2026.12.14 23:02:09 Debug - [Video Playback] URL 'https://youtu.be/abc' resolved to 'https://youtu.be/abc'"
+            ),
+            None
+        );
+
+        assert_eq!(
+            detect_playback_outcome(
+                "2026.12.14 23:02:09 Debug - NativeProcess.HasExited: process exited with code 1, took 4714 ms. Command line: C:/.../yt-dlp.exe (...)"
+            ),
+            Some(PlaybackOutcome::Failed)
+        );
+        assert_eq!(
+            detect_playback_outcome(
+                "2026.12.14 23:02:10 Error - [AVProVideo] Error: Loading failed. File not found"
+            ),
+            Some(PlaybackOutcome::Failed)
+        );
+        assert_eq!(
+            detect_playback_outcome(
+                "2026.12.14 23:02:10 Error - [TVManager] Video Error: PlayerError"
+            ),
+            Some(PlaybackOutcome::Failed)
+        );
+        assert_eq!(
+            detect_playback_outcome("2026.12.14 06:59:16 Error - [AVProVideo] No MediaReference specified"),
+            None
+        );
+    }
+}
