@@ -76,11 +76,12 @@ pub fn save_history_file(path: &Path, entries: &[HistoryEntry]) -> io::Result<()
     }
     let json = serde_json::to_string_pretty(entries)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    crate::data_file::preserve_corrupt::<Vec<HistoryEntry>>(path)?;
     let tmp_path = path.with_extension("json.tmp");
     fs::write(&tmp_path, format!("{json}\n"))?;
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        fs::write(path, format!("{json}\n")).map_err(|_| err)?;
+        return Err(err);
     }
     Ok(())
 }

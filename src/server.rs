@@ -139,6 +139,7 @@ struct StatusApiResponse {
     current_video: Option<CurrentVideo>,
     config_generation: u64,
     config_error: Option<String>,
+    using_defaults: bool,
     version: &'static str,
     autostart_enabled: bool,
     autostart_path_mismatch: bool,
@@ -311,6 +312,7 @@ async fn status_handler(State(state): State<AppState>) -> Json<StatusApiResponse
         current_video,
         config_generation: state.config_service.generation(),
         config_error: snapshot.config_error.clone(),
+        using_defaults: snapshot.using_defaults,
         version: env!("CARGO_PKG_VERSION"),
         autostart_enabled: autostart.enabled,
         autostart_path_mismatch: autostart.path_mismatch,
@@ -566,6 +568,10 @@ async fn shutdown_handler(State(state): State<AppState>) -> Json<serde_json::Val
     Json(json!({ "ok": true }))
 }
 
+fn can_reprocess(last_seen: u64, now: u64) -> bool {
+    now.checked_sub(last_seen).is_some_and(|age| age <= 300)
+}
+
 /// `GET /api/rejected-domains` (DESIGN.md §12): pending events first
 /// (newest first), then ignored ones, plus the pending count.
 async fn rejected_domains_handler(State(state): State<AppState>) -> Json<RejectedDomainsApiResponse> {
@@ -637,11 +643,9 @@ async fn allow_rejected_domain_handler(
     body: Option<Json<AllowRequest>>,
 ) -> Result<Json<AllowApiResponse>, ApiError> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    let removed = {
-        let mut store = state.rejected_store.lock().await;
-        store.allow(&id)
-    };
-    let Some(event) = removed else {
+    // Serialize competing approvals. The event remains pending if saving fails.
+    let mut store = state.rejected_store.lock().await;
+    let Some(event) = store.events.iter().find(|event| event.id == id) else {
         return Err(not_found_error(
             "rejected_event_not_found",
             format!("No rejected-domain event with id '{id}'"),
@@ -666,6 +670,8 @@ async fn allow_rejected_domain_handler(
         .save(new_config)
         .await
         .map_err(config_error_to_api_error)?;
+    let event = store.allow(&id).expect("event held under the same store lock");
+    drop(store);
     apply_config_snapshot(&state, &snapshot).await;
     let _ = state.ui_tx.send(RelayUiMessage::ConfigChanged {
         generation: snapshot.generation,
@@ -685,7 +691,7 @@ async fn allow_rejected_domain_handler(
     // dispatcher as if freshly detected. The watcher cooldown does not
     // apply here — the user explicitly asked for it.
     let mut reprocessed = false;
-    if req.reprocess {
+    if req.reprocess && can_reprocess(event.last_seen_unix, now_unix()) {
         if let Some(tx) = &state.event_tx {
             let url_event = UrlDetectedEvent {
                 url: event.url.clone(),
@@ -789,24 +795,32 @@ async fn patch_history_handler(
     body: Option<Json<FavoritePatchRequest>>,
 ) -> Result<Json<HistoryEntry>, ApiError> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
-    let updated = {
-        let mut guard = state.history.write().await;
-        let Some(entry) = guard.iter_mut().find(|e| e.id == id) else {
-            return Err(not_found_error(
-                "history_entry_not_found",
-                format!("No history entry with id '{id}'"),
-            ));
-        };
-        let new_favorite = req.favorite.unwrap_or(!entry.favorite);
-        entry.favorite = new_favorite;
-        entry.favorite_at = if new_favorite {
-            Some(format_unix_local(now_unix()))
-        } else {
-            None
-        };
-        entry.clone()
+    // Same lock order as persist_history. Publish only a durable change.
+    let _save = state.history_save_lock.lock().await;
+    let mut guard = state.history.write().await;
+    let Some(index) = guard.iter().position(|e| e.id == id) else {
+        return Err(not_found_error(
+            "history_entry_not_found",
+            format!("No history entry with id '{id}'"),
+        ));
     };
-    persist_history(&state).await;
+    let mut updated = guard[index].clone();
+    updated.favorite = req.favorite.unwrap_or(!updated.favorite);
+    updated.favorite_at = updated.favorite.then(|| format_unix_local(now_unix()));
+    if let Some(path) = state.history_path.clone() {
+        let mut entries: Vec<_> = guard.iter().cloned().collect();
+        entries[index] = updated.clone();
+        tokio::task::spawn_blocking(move || save_history_file(&path, &entries))
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|result| result)
+            .map_err(|err| {
+                warn!("Failed to save favorite: {err}");
+                ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "history_save_failed",
+                              "Could not save the favorite")
+            })?;
+    }
+    guard[index] = updated.clone();
     let _ = state
         .ui_tx
         .send(RelayUiMessage::FavoriteChanged { entry: updated.clone() });
@@ -1269,6 +1283,14 @@ mod tests {
     use crate::config_service::ConfigService;
     use crate::metadata::VideoMetadata;
     use crate::models::UrlDetectedEvent;
+
+    #[test]
+    fn reprocess_window_includes_exactly_five_minutes() {
+        assert!(can_reprocess(100, 399));
+        assert!(can_reprocess(100, 400));
+        assert!(!can_reprocess(100, 401));
+        assert!(!can_reprocess(101, 100));
+    }
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let nanos = SystemTime::now()
@@ -1977,7 +1999,7 @@ mod tests {
         let id = {
             let mut store = state.rejected_store.lock().await;
             let outcome = store
-                .record(url, Some("Test World".to_string()), 1_797_328_800, "2026/12/15 10:00:00".to_string())
+                .record(url, Some("Test World".to_string()), now_unix(), format_unix_local(now_unix()))
                 .expect("seed URL must be eligible");
             outcome.event.id
         };
@@ -2641,5 +2663,36 @@ mod tests {
         mock_task.abort();
         server_task.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn allow_save_error_keeps_pending_event_for_retry() {
+        let dir = temp_dir("retry_allow");
+        let path = dir.join("config.json");
+        let mut state = AppState::with_detailed_mode(16, false);
+        state.config_service = ConfigService::load_or_create(&path);
+        let id = seed_rejected_event(&state, "https://retry.invalid/test").await;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(allow_rejected_domain_handler(State(state.clone()), Path(id.clone()), None).await.is_err());
+        assert_eq!(state.rejected_store.lock().await.pending_count(), 1);
+        std::fs::remove_dir(tmp).unwrap();
+        assert!(allow_rejected_domain_handler(State(state.clone()), Path(id), None).await.is_ok());
+        assert_eq!(state.rejected_store.lock().await.pending_count(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn favorite_write_failure_does_not_change_memory() {
+        let dir = temp_dir("favorite_failure");
+        let mut state = AppState::with_detailed_mode(16, false);
+        state.history_path = Some(dir.join("history.json"));
+        std::fs::create_dir(dir.join("history.json.tmp")).unwrap();
+        let entry = HistoryEntry::new(1, "https://media.invalid/v".into(), "test".into(),
+            1, "2026/12/16 00:00:00".into(), "unknown".into(), false, None, Default::default());
+        state.history.write().await.push_front(entry);
+        assert!(patch_history_handler(State(state.clone()), Path(1), None).await.is_err());
+        assert!(!state.history.read().await[0].favorite);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

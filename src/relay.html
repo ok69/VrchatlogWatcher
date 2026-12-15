@@ -667,6 +667,7 @@
         </select>
         <span id="history-count" class="meta"></span>
       </div>
+      <div id="favorite-error" role="alert"></div>
       <ul id="history-list" class="history-list">
         <li class="history-empty">履歴はありません</li>
       </ul>
@@ -1210,7 +1211,8 @@
             if (stResp.ok) {
               const st = await stResp.json();
               if (st.config_error) {
-                settingsConfigErrorEl.textContent = "設定ファイルに問題があるため、直前の正常な設定で動作しています: " + st.config_error;
+                const fallback = st.using_defaults ? "既定の設定" : "直前の正常な設定";
+                settingsConfigErrorEl.textContent = "設定ファイルに問題があるため、" + fallback + "で動作しています。 " + st.config_error;
                 settingsConfigErrorEl.classList.add("visible");
               } else {
                 settingsConfigErrorEl.classList.remove("visible");
@@ -1539,12 +1541,17 @@
         }
       }
 
+      function canReprocess(ev) {
+        const age = Math.floor(Date.now() / 1000) - ev.last_seen_unix;
+        return ev.last_seen_unix > 0 && age >= 0 && age <= 300;
+      }
+
       function openAllowModal(ev) {
         allowTarget = ev;
         document.getElementById("allow-modal-domain").textContent = ev.suggested_domain || ev.host || "";
         document.getElementById("allow-modal-url").textContent = ev.url || "";
-        // Reprocessing is offered only when the latest URL is under 5 minutes old (§5.2).
-        const recent = ev.last_seen_unix && (Date.now() / 1000 - ev.last_seen_unix) <= 300;
+        // Reprocessing is offered only when the latest URL is at most 5 minutes old (§5.2).
+        const recent = canReprocess(ev);
         document.getElementById("allow-modal-reprocess-row").style.display = recent ? "" : "none";
         document.getElementById("allow-modal-reprocess").checked = true;
         document.getElementById("allow-modal-feedback").textContent = "";
@@ -1566,7 +1573,7 @@
         const ev = allowTarget;
         const reprocessRow = document.getElementById("allow-modal-reprocess-row");
         const reprocess = document.getElementById("allow-modal-reprocess").checked
-          && reprocessRow.style.display !== "none";
+          && reprocessRow.style.display !== "none" && canReprocess(ev);
         const feedback = document.getElementById("allow-modal-feedback");
         feedback.textContent = "許可しています...";
         try {
@@ -1966,6 +1973,7 @@
       }
 
       async function toggleFavorite(item, btn) {
+        document.getElementById("favorite-error").textContent = "";
         if (btn) btn.disabled = true;
         try {
           const resp = await fetch(`/api/history/${encodeURIComponent(item.id)}`, {
@@ -1974,12 +1982,13 @@
             body: JSON.stringify({ favorite: !item.favorite })
           });
           if (!resp.ok) {
-            console.error("Failed to toggle favorite:", resp.status);
+            throw new Error("Favorite save failed: " + resp.status);
             return;
           }
           const updated = await resp.json();
           upsertHistoryEntry(updated);
         } catch (err) {
+          document.getElementById("favorite-error").textContent = "お気に入りを保存できませんでした。";
           console.error("Failed to toggle favorite:", err);
         } finally {
           if (btn) btn.disabled = false;
