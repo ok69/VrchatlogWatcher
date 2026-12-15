@@ -186,17 +186,9 @@ pub fn parse_toast_arg(arg: &str) -> Option<&str> {
 /// Deduplicating notification sender. Cheap to clone; the dedup map is
 /// shared, so all call sites suppress each other's repeats.
 ///
-/// `send_enabled` is true in the real app. Unit tests must use
-/// `Notifier::disabled()`: on Windows the platform send is a real WinRT
-/// toast via `CoInitializeEx` + `ToastNotificationManager` on a tokio
-/// blocking thread, and a unit-test process has no COM apartment control
-/// or toast registration — firing real toasts there (as the update-check
-/// and dedup tests used to do) produced phantom "v0.2.0 released"
-/// notifications in the Windows test run and is the most suspicious
-/// Windows-only activity in the test suite (see the 0xc0000005
-/// investigation: no definite crash bug was found in the toast/tray/COM
-/// paths after audit, but tests must not touch the shell). Dedup
-/// bookkeeping still happens when disabled; only the OS send is skipped.
+/// Disabled notifiers still record dedup timestamps without invoking WinRT.
+/// This keeps tests off the desktop and lets monitoring continue if MTA
+/// initialization fails.
 #[derive(Debug)]
 pub struct Notifier {
     last_sent: Mutex<HashMap<(NotificationKind, String), Instant>>,
@@ -207,7 +199,7 @@ impl Default for Notifier {
     fn default() -> Self {
         Self {
             last_sent: Mutex::new(HashMap::new()),
-            send_enabled: true,
+            send_enabled: !cfg!(test),
         }
     }
 }
@@ -218,8 +210,7 @@ impl Notifier {
     }
 
     /// A notifier that records dedup timestamps but never touches the OS
-    /// notification path. For unit tests only.
-    #[cfg(test)]
+    /// notification path.
     pub fn disabled() -> Self {
         Self {
             send_enabled: false,
@@ -304,7 +295,8 @@ pub(crate) mod toast_windows {
     use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
     use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CoUninitialize,
+        CoCreateInstance, CoDecrementMTAUsage, CoIncrementMTAUsage, CoInitializeEx,
+        CoTaskMemAlloc, CoUninitialize, CO_MTA_USAGE_COOKIE,
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, IPersistFile,
     };
     use windows::Win32::System::Variant::VT_LPWSTR;
@@ -425,17 +417,41 @@ pub(crate) mod toast_windows {
         }
     }
 
+    /// windows-core caches agile WinRT factories across calls. A worker's
+    /// CoUninitialize must not tear down the last MTA between two toasts.
+    pub struct ToastMta(CO_MTA_USAGE_COOKIE);
+
+    impl ToastMta {
+        pub fn acquire() -> Option<Self> {
+            // SAFETY: every successful increment is paired with one decrement in Drop.
+            match unsafe { CoIncrementMTAUsage() } {
+                Ok(cookie) => Some(Self(cookie)),
+                Err(err) => {
+                    warn!("Windows notifications disabled: could not initialize the MTA: {err}");
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for ToastMta {
+        fn drop(&mut self) {
+            // SAFETY: this guard owns the cookie returned by CoIncrementMTAUsage.
+            if let Err(err) = unsafe { CoDecrementMTAUsage(self.0) } {
+                warn!("Could not release the toast MTA: {err}");
+            }
+        }
+    }
+
     /// Sends one toast on the calling thread. The caller runs this on a
     /// blocking thread: WinRT needs a COM apartment, and the tokio
     /// runtime threads are not initialized for COM.
     pub fn send_toast_sync(title: &str, body: &str, launch_arg: &str) -> Result<(), String> {
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let initialized = hr.is_ok();
+            hr.ok().map_err(|err| format!("CoInitializeEx: {err}"))?;
             let result = send_toast_inner(title, body, launch_arg);
-            if initialized {
-                CoUninitialize();
-            }
+            CoUninitialize();
             result
         }
     }

@@ -109,6 +109,9 @@ fn is_status(v: &Value, status: &str) -> bool {
 /// A running binary instance with a mocked log dir and a recorder script
 /// standing in for the browser command.
 struct TestApp {
+    // Windows enforces one instance per logon session. Hold through child.wait().
+    #[cfg(windows)]
+    _instance: tokio::sync::MutexGuard<'static, ()>,
     dir: PathBuf,
     port: u16,
     log_file: PathBuf,
@@ -120,6 +123,10 @@ struct TestApp {
 
 impl TestApp {
     async fn spawn(name: &str, seed_log: &str) -> Self {
+        #[cfg(windows)]
+        static INSTANCE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        #[cfg(windows)]
+        let instance = INSTANCE.lock().await;
         let dir = unique_dir(name);
         let logs_dir = dir.join("logs");
         fs::create_dir_all(&logs_dir).unwrap();
@@ -136,6 +143,10 @@ impl TestApp {
         let browser_command = recorder_command(&dir, &opened_file);
 
         let config = serde_json::json!({
+            "schema_version": 2,
+            "notifications": { "enabled": false },
+            "updates": { "check_on_startup": false },
+            "ui": { "open_on_first_launch": false },
             "log_dir": logs_dir.to_string_lossy(),
             "poll_interval_ms": 50,
             "file_check_interval_sec": 1,
@@ -153,35 +164,11 @@ impl TestApp {
 
         let stdout_file = fs::File::create(dir.join("server-stdout.log")).unwrap();
         let stderr_file = fs::File::create(dir.join("server-stderr.log")).unwrap();
-        // Resolve the binary under test. CARGO_BIN_EXE_<name> is unreliable
-        // here (when run with `--test integration` the binary is not in the
-        // unit graph and the variable can point at a stale path), and the
-        // test executable itself lives in an unusual build-script output
-        // directory in this environment, so resolve from the manifest dir.
-        // `cargo build` (or plain `cargo test`, which builds the binary)
-        // must have run first.
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let bin = std::env::var("CARGO_BIN_EXE_vrchat_url_relay")
-            .map(PathBuf::from)
-            .ok()
-            .filter(|p| p.exists())
-            .or_else(|| {
-                let p = manifest_dir.join("target/debug/vrchat-url-relay");
-                p.exists().then_some(p)
-            })
-            .or_else(|| {
-                let p = manifest_dir.join("target/release/vrchat-url-relay");
-                p.exists().then_some(p)
-            })
-            .unwrap_or_else(|| {
-                manifest_dir.join("target/debug/vrchat-url-relay")
-            });
-        assert!(
-            bin.exists(),
-            "vrchat-url-relay binary not found at {}; run `cargo build` first",
-            bin.display()
-        );
-        let child = Command::new(bin)
+        // Cargo provides the exact target path, including the Windows .exe suffix.
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vrchat-url-relay"));
+        #[cfg(windows)]
+        command.env("APPDATA", &dir);
+        let child = command
             .arg("--config")
             .arg(&config_path)
             .env("RUST_LOG", "info")
@@ -191,6 +178,8 @@ impl TestApp {
             .expect("spawn vrchat-url-relay");
 
         let app = Self {
+            #[cfg(windows)]
+            _instance: instance,
             dir,
             port,
             log_file,
@@ -207,7 +196,7 @@ impl TestApp {
         let mut out = String::new();
         for name in ["server-stdout.log", "server-stderr.log"] {
             if let Ok(text) = fs::read_to_string(self.dir.join(name)) {
-                let start = text.len().saturating_sub(2000);
+                let start = text.ceil_char_boundary(text.len().saturating_sub(2000));
                 out.push_str(&format!("\n--- {name} (tail) ---\n{}", &text[start..]));
             }
         }
@@ -219,7 +208,12 @@ impl TestApp {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             if let Ok(resp) = self.http.get(&url).send().await {
-                if resp.status().is_success() {
+                // The listener can be ready before the watcher seeks to EOF.
+                // Appending earlier would turn the test input into old history.
+                if resp.status().is_success()
+                    && fs::read_to_string(self.dir.join("server-stdout.log"))
+                        .is_ok_and(|log| log.contains("Watching log file:"))
+                {
                     return;
                 }
             }
@@ -380,10 +374,12 @@ async fn youtube_url_reaches_ws_and_history() {
 
     let hist = app
         .wait_history(Duration::from_secs(5), |h| {
-            h["entries"]
-                .as_array()
-                .map(|e| e.iter().any(|x| x["url"] == url))
-                .unwrap_or(false)
+            // The API exposes the in-memory entry before the background file rename.
+            app.history_file().is_file()
+                && h["entries"]
+                    .as_array()
+                    .map(|e| e.iter().any(|x| x["url"] == url))
+                    .unwrap_or(false)
         })
         .await;
     let entry = hist["entries"]
@@ -523,7 +519,7 @@ async fn no_ws_client_opens_relay_url_via_browser_command() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         if let Ok(content) = fs::read_to_string(&app.opened_file) {
-            if content.contains(&expected) {
+            if content.lines().any(|line| line == expected) {
                 break;
             }
         }

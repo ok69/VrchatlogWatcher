@@ -101,25 +101,35 @@ fn parse_args() -> CliArgs {
     args
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     init_logging();
+    // Keep the MTA alive until Tokio has joined all blocking toast tasks.
+    #[cfg(windows)]
+    let toast_mta = notifications::toast_windows::ToastMta::acquire();
+    #[cfg(windows)]
+    run(toast_mta.is_some());
+    #[cfg(not(windows))]
+    run(true);
+}
 
+#[tokio::main]
+async fn run(notifications_available: bool) {
     let args = parse_args();
     let config_path = args.config.clone().unwrap_or_else(default_config_path);
     let config_existed = config_path.exists();
-    // ConfigService: invalid config falls back to defaults (the error is
+    // ConfigService: invalid config uses the last good copy or defaults (the error is
     // recorded and visible via GET /api/status) instead of exiting, and an
     // old file is migrated with a .bak kept (DESIGN.md §7.1, §13).
     let config_service = ConfigService::load_or_create(&config_path);
     let snapshot = config_service.snapshot();
     let config = snapshot.config.clone();
-    if let Some(err) = &snapshot.config_error {
-        warn!("Configuration problem, running with defaults: {err}");
-    } else if config_existed {
-        info!("Loaded configuration from {}", config_path.display());
-    } else {
-        info!("Generated default config.json at {}", config_path.display());
+    // ConfigService logs which fallback was actually used on error.
+    if snapshot.config_error.is_none() {
+        if config_existed {
+            info!("Loaded configuration from {}", config_path.display());
+        } else {
+            info!("Generated default config.json at {}", config_path.display());
+        }
     }
 
     let mode = match config.control_mode() {
@@ -180,6 +190,9 @@ async fn main() {
     );
 
     let mut state = AppState::with_detailed_mode(64, config.detailed_log_mode);
+    if !notifications_available {
+        state.notifier = Arc::new(notifications::Notifier::disabled());
+    }
     state.config_service = config_service.clone();
     state.csrf_token = std::sync::Arc::new(security::generate_csrf_token());
     state.history_path = Some(history_path.clone());
@@ -375,6 +388,8 @@ async fn main() {
             watcher_monitoring,
             event_tx,
             watcher_shutdown,
+            #[cfg(test)]
+            None,
         );
     });
 
@@ -667,6 +682,7 @@ fn run_log_watcher_loop(
     monitoring_active: Arc<std::sync::atomic::AtomicBool>,
     event_tx: mpsc::Sender<RelayEvent>,
     shutdown_rx: watch::Receiver<bool>,
+    #[cfg(test)] ready: Option<std::sync::mpsc::Sender<()>>,
 ) {
     let mut config = config_service.snapshot().config.clone();
     let mut config_rx = config_service.subscribe();
@@ -676,6 +692,10 @@ fn run_log_watcher_loop(
 
     let mut watcher = LogWatcher::new(initial_log_dir);
     watcher.initialize();
+    #[cfg(test)]
+    if let Some(ready) = ready {
+        let _ = ready.send(());
+    }
 
     let extractor = UrlExtractor::new();
     let mut debouncer = UrlDebouncer::new(Duration::from_secs(config.cooldown_sec));
@@ -1312,9 +1332,14 @@ mod tests {
     ) {
         let (event_tx, event_rx) = mpsc::channel::<RelayEvent>(32);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
-            run_log_watcher_loop(log_dir, service, monitoring, event_tx, shutdown_rx);
+            run_log_watcher_loop(
+                log_dir, service, monitoring, event_tx, shutdown_rx, Some(ready_tx),
+            );
         });
+        // Wait until the initial seek to EOF has finished before appending a live URL.
+        ready_rx.recv_timeout(Duration::from_secs(5)).expect("watcher startup");
         (event_rx, shutdown_tx, handle)
     }
 
@@ -1330,10 +1355,6 @@ mod tests {
         let monitoring = Arc::new(AtomicBool::new(true));
         let (mut event_rx, shutdown_tx, handle) =
             start_watcher(log_dir.clone(), service.clone(), monitoring.clone());
-        // Let the watcher thread initialize (seek to EOF) before appending,
-        // otherwise the first line can be swallowed as history.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-
         // A fresh URL is detected.
         append_line(
             &log_path,
