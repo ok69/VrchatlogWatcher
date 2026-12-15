@@ -3,6 +3,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 /// Supported single-tab update strategies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +322,34 @@ pub fn backup_config_file(path: &Path) -> io::Result<()> {
     let bak_path = path.with_extension("json.bak");
     fs::copy(path, bak_path)?;
     Ok(())
+}
+
+/// Path of the last-good config copy kept next to `config.json`
+/// (`config.json.last-good`). DESIGN.md §7.1 requires an invalid config to
+/// be rejected while the app keeps running on the last good one — including
+/// across a restart, so the last adopted config is persisted here.
+pub fn last_good_config_path(path: &Path) -> PathBuf {
+    path.with_extension("json.last-good")
+}
+
+/// Atomically saves `config` as the last-good copy. Best effort: a failure
+/// only warns, it never blocks the config save it follows.
+pub fn save_last_good_config(path: &Path, config: &Config) {
+    let last_good = last_good_config_path(path);
+    if let Err(err) = save_config_atomic(&last_good, config) {
+        warn!(
+            "Failed to save last-good config {}: {err}",
+            last_good.display()
+        );
+    }
+}
+
+/// Loads the last-good copy, if it exists and still parses/validates.
+/// Returns `None` when there is no copy or it is itself unusable.
+pub fn load_last_good_config(path: &Path) -> Option<Config> {
+    let last_good = last_good_config_path(path);
+    let content = fs::read_to_string(&last_good).ok()?;
+    Config::load_from_str(&content).ok()
 }
 
 /// Returns `config.json` alongside the executable, falling back to CWD.

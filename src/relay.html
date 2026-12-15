@@ -733,6 +733,7 @@
         <span id="settings-generation" class="meta"></span>
       </div>
       <div id="settings-external-notice" class="notice">設定が外部から変更されました。保存していない変更がある場合は内容を確認してください。</div>
+      <div id="settings-config-error" class="notice warn"></div>
       <div id="restart-notice" class="notice warn">ポートを変更しました。新しいポートで有効にするにはアプリの再起動が必要です（旧ポートで稼働を続けています）。</div>
       <div class="form-grid" id="settings-form">
         <div class="form-section">許可ドメイン</div>
@@ -989,6 +990,7 @@
       const settingsGenerationEl = document.getElementById("settings-generation");
       const externalNoticeEl = document.getElementById("settings-external-notice");
       const restartNoticeEl = document.getElementById("restart-notice");
+      const settingsConfigErrorEl = document.getElementById("settings-config-error");
       const autostartStatusEl = document.getElementById("autostart-status");
       const autostartMismatchEl = document.getElementById("autostart-mismatch");
 
@@ -1200,6 +1202,23 @@
           settingsDirty = false;
           clearFieldErrors();
           restartNoticeEl.classList.remove("visible");
+          // Show a startup/reload config error (DESIGN.md §7.1): the app
+          // keeps running on the last-good config, and the settings tab
+          // must say so instead of silently showing the fallback values.
+          try {
+            const stResp = await fetch("/api/status");
+            if (stResp.ok) {
+              const st = await stResp.json();
+              if (st.config_error) {
+                settingsConfigErrorEl.textContent = "設定ファイルに問題があるため、直前の正常な設定で動作しています: " + st.config_error;
+                settingsConfigErrorEl.classList.add("visible");
+              } else {
+                settingsConfigErrorEl.classList.remove("visible");
+              }
+            }
+          } catch (err) {
+            console.error("Failed to fetch config error:", err);
+          }
         } catch (err) {
           settingsFeedbackEl.textContent = "設定の読み込みに失敗しました";
           console.error("Failed to fetch config:", err);

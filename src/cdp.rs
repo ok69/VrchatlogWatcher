@@ -215,12 +215,125 @@ async fn http_request(
         .map_err(|e| format!("Failed writing CDP HTTP request: {e}"))?;
 
     let mut raw = Vec::new();
-    timeout(CDP_TIMEOUT, stream.read_to_end(&mut raw))
+    timeout(CDP_TIMEOUT, read_framed_response(&mut stream, &mut raw))
         .await
         .map_err(|_| "Timed out reading CDP HTTP response".to_string())?
         .map_err(|e| format!("Failed reading CDP HTTP response: {e}"))?;
 
     parse_http_response(&raw)
+}
+
+/// Reads one HTTP response, stopping at the end of its body as described
+/// by its own framing (Content-Length or chunked transfer encoding).
+///
+/// Chrome's DevTools HTTP server keeps the connection alive even when the
+/// request asks for `Connection: close`, so `read_to_end` (which waits
+/// for EOF) timed out on every CDP request. Reading by framing instead
+/// also makes the read end promptly on servers that do close.
+async fn read_framed_response(
+    stream: &mut TcpStream,
+    raw: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    let mut chunk = [0u8; 8192];
+
+    // 1. Read until the headers are complete.
+    let header_end = loop {
+        if let Some(pos) = find_subslice(raw, b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            // EOF before the headers finished: let parse_http_response
+            // report the malformed response.
+            return Ok(());
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if raw.len() > 1 << 20 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP response headers too large",
+            ));
+        }
+    };
+
+    // 2. Read the body according to the headers' framing.
+    let headers = String::from_utf8_lossy(&raw[..header_end]);
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    for line in headers.lines().skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse().ok();
+            } else if name.trim().eq_ignore_ascii_case("transfer-encoding")
+                && value.to_ascii_lowercase().contains("chunked")
+            {
+                is_chunked = true;
+            }
+        }
+    }
+
+    if is_chunked {
+        loop {
+            if chunked_body_complete(&raw[header_end..]) {
+                break;
+            }
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+    } else if let Some(len) = content_length {
+        while raw.len() < header_end + len {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        raw.truncate(header_end + len);
+    } else {
+        // No framing at all: fall back to reading until EOF.
+        loop {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+    }
+    Ok(())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Whether the buffered chunked body already contains its terminal
+/// zero-size chunk. Runs out of data mid-chunk (or mid-size-line) means
+/// "not complete yet"; malformed input means "stop reading and let
+/// decode_chunked report it".
+fn chunked_body_complete(mut input: &[u8]) -> bool {
+    loop {
+        let Some(pos) = find_subslice(input, b"\r\n") else {
+            return false;
+        };
+        let size_str = match std::str::from_utf8(&input[..pos]) {
+            Ok(s) => s.split(';').next().unwrap_or("").trim(),
+            Err(_) => return true,
+        };
+        let Ok(size) = usize::from_str_radix(size_str, 16) else {
+            return true;
+        };
+        input = &input[pos + 2..];
+        if size == 0 {
+            return true;
+        }
+        if input.len() < size + 2 {
+            return false;
+        }
+        input = &input[size + 2..];
+    }
 }
 
 fn parse_http_response(raw: &[u8]) -> Result<(u16, Vec<u8>), String> {
@@ -401,5 +514,50 @@ mod tests {
         // Same value again is a no-op.
         cdp.set_endpoint("http://127.0.0.1:9223".to_string());
         assert_eq!(cdp.endpoint(), "http://127.0.0.1:9223");
+    }
+
+    /// Chrome's DevTools HTTP server answers with a chunked body and keeps
+    /// the connection alive even after `Connection: close`, so reading to
+    /// EOF timed out on every CDP request. The framed read must return
+    /// promptly once the terminal chunk arrives.
+    #[tokio::test]
+    async fn http_request_reads_chunked_response_without_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if find_subslice(&buf, b"\r\n\r\n").is_some() {
+                    break;
+                }
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n[]\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            // Hold the connection open: the old read_to_end implementation
+            // waited for EOF here until the 5 s timeout.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(2),
+            http_request("127.0.0.1", addr.port(), "GET", "/json/list"),
+        )
+        .await
+        .expect("http_request must return before the CDP timeout")
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"[]");
+        server.abort();
     }
 }

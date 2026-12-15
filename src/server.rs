@@ -271,7 +271,18 @@ pub async fn bind_local_server(port: u16) -> std::io::Result<tokio::net::TcpList
 async fn relay_page_handler(State(state): State<AppState>) -> Html<String> {
     // Embed the per-process CSRF token so the management UI can call
     // mutating APIs (DESIGN.md §14).
-    Html(RELAY_HTML.replace("__CSRF_TOKEN__", &state.csrf_token))
+    //
+    // Replace ONLY the meta tag's placeholder. relay.html also uses
+    // "__CSRF_TOKEN__" as a sentinel inside csrfHeaders()
+    // (`token !== "__CSRF_TOKEN__"`), which must stay intact: a blanket
+    // replace rewrote the sentinel to the real token, making the check
+    // always false so the UI sent no CSRF header at all (every mutating
+    // UI call then got 403).
+    Html(RELAY_HTML.replacen(
+        "content=\"__CSRF_TOKEN__\"",
+        &format!("content=\"{}\"", state.csrf_token),
+        1,
+    ))
 }
 
 async fn status_handler(State(state): State<AppState>) -> Json<StatusApiResponse> {
@@ -1327,9 +1338,16 @@ mod tests {
         assert!(resp.contains("detailed-mode-btn"));
         assert!(resp.contains("import-history-btn"));
         assert!(resp.contains("groupConsecutiveEntries"));
-        // The CSRF token is embedded in the page and the placeholder is gone.
+        // The CSRF token is embedded in the page's meta tag, while the
+        // csrfHeaders() sentinel ("__CSRF_TOKEN__") stays intact so the
+        // UI actually sends the header.
         assert!(resp.contains("csrf-token"));
-        assert!(!resp.contains("__CSRF_TOKEN__"));
+        let meta = format!(
+            "content=\"{}\"",
+            state.csrf_token
+        );
+        assert!(resp.contains(&meta));
+        assert!(resp.contains("token !== \"__CSRF_TOKEN__\""));
 
         // Verify WebSocket connects, replays initial event, broadcasts new event, and cleans up count
         let ws_url = format!("ws://{addr}/ws");

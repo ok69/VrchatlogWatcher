@@ -937,10 +937,31 @@ async fn run_dispatcher(
     let playback_window = Duration::from_secs(60);
     let mut mute_rechecks: VecDeque<tokio::time::Instant> = VecDeque::new();
 
+    // Shutdown signal (Ctrl+C, tray quit, POST /api/shutdown). The
+    // dispatcher must watch it explicitly: the event channel can never
+    // close on its own because AppState holds a sender clone
+    // (state.event_tx), so without this branch the dispatcher waited on
+    // event_rx.recv() forever and the process never exited after tray
+    // quit — leaving the browser muted as well.
+    let mut shutdown_rx = state.shutdown_rx.clone();
+
     loop {
         let next_recheck = mute_rechecks.front().copied();
 
         tokio::select! {
+            _ = async {
+                loop {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                info!("Dispatcher shutting down.");
+                break;
+            }
             config_result = config_rx.recv() => {
                 match config_result {
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {

@@ -17,7 +17,8 @@ use tokio::sync::{broadcast, Mutex};
 use tracing::{info, warn};
 
 use crate::config::{
-    backup_config_file, save_config_atomic, Config, ConfigError, CONFIG_SCHEMA_VERSION,
+    backup_config_file, load_last_good_config, save_config_atomic, save_last_good_config,
+    Config, ConfigError, CONFIG_SCHEMA_VERSION,
 };
 
 /// Immutable view of the configuration at one generation.
@@ -68,20 +69,26 @@ impl ConfigService {
     /// (pre-`schema_version: 2`) file is migrated: the original is kept as
     /// `config.json.bak` (one generation) and the normalized file is saved
     /// atomically. A file that cannot be parsed or fails validation is NOT
-    /// adopted: the service keeps running on defaults and records the error
-    /// in the snapshot (`config_error`) so the API can surface it.
+    /// adopted: the service keeps running on the last-good config
+    /// (DESIGN.md §7.1) — the `config.json.last-good` copy written whenever
+    /// a config was last successfully adopted — and records the error in
+    /// the snapshot (`config_error`) so the API and UI can surface it.
+    /// Only when no last-good copy exists does it fall back to defaults.
     pub fn load_or_create(path: &Path) -> Self {
         let path_buf = path.to_path_buf();
         if !path.exists() {
             return match Config::load_or_create(path) {
-                Ok((cfg, _)) => Self::new(
-                    Some(path_buf),
-                    ConfigSnapshot {
-                        generation: 1,
-                        config: cfg,
-                        config_error: None,
-                    },
-                ),
+                Ok((cfg, _)) => {
+                    save_last_good_config(path, &cfg);
+                    Self::new(
+                        Some(path_buf),
+                        ConfigSnapshot {
+                            generation: 1,
+                            config: cfg,
+                            config_error: None,
+                        },
+                    )
+                }
                 Err(err) => {
                     let msg = err.to_string();
                     warn!("{msg}");
@@ -106,6 +113,7 @@ impl ConfigService {
                         CONFIG_SCHEMA_VERSION
                     );
                 }
+                save_last_good_config(path, &cfg);
                 Self::new(
                     Some(path_buf),
                     ConfigSnapshot {
@@ -116,18 +124,37 @@ impl ConfigService {
                 )
             }
             Err(err) => {
-                warn!(
-                    "Invalid config file {}; running with defaults: {err}",
-                    path.display()
-                );
-                Self::new(
-                    Some(path_buf),
-                    ConfigSnapshot {
-                        generation: 1,
-                        config: Config::default(),
-                        config_error: Some(err.to_string()),
-                    },
-                )
+                let msg = err.to_string();
+                match load_last_good_config(path) {
+                    Some(last_good) => {
+                        warn!(
+                            "Invalid config file {}; running on last-good config: {msg}",
+                            path.display()
+                        );
+                        Self::new(
+                            Some(path_buf),
+                            ConfigSnapshot {
+                                generation: 1,
+                                config: last_good,
+                                config_error: Some(msg),
+                            },
+                        )
+                    }
+                    None => {
+                        warn!(
+                            "Invalid config file {}; no last-good copy, running with defaults: {msg}",
+                            path.display()
+                        );
+                        Self::new(
+                            Some(path_buf),
+                            ConfigSnapshot {
+                                generation: 1,
+                                config: Config::default(),
+                                config_error: Some(msg),
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -185,6 +212,7 @@ impl ConfigService {
         let _guard = self.save_lock.lock().await;
         if let Some(path) = &self.path {
             save_config_atomic(path, &new_config).map_err(ConfigError::Io)?;
+            save_last_good_config(path, &new_config);
         }
         let snap = Arc::new(ConfigSnapshot {
             generation: self.snapshot().generation + 1,
@@ -210,6 +238,7 @@ impl ConfigService {
         let _guard = self.save_lock.lock().await;
         match Self::read_and_migrate(&path) {
             Ok((cfg, _)) => {
+                save_last_good_config(&path, &cfg);
                 let snap = Arc::new(ConfigSnapshot {
                     generation: self.snapshot().generation + 1,
                     config: cfg,
@@ -317,6 +346,36 @@ mod tests {
         // The user's file is untouched.
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), broken);
         assert!(!dir.join("config.json.bak").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_config_falls_back_to_last_good() {
+        let dir = temp_dir("lastgood");
+        let cfg_path = dir.join("config.json");
+        // Last adopted config: cooldown 9 s. A later broken edit must not
+        // revert the app to defaults (15 s) on restart (DESIGN.md §7.1).
+        fs::write(&cfg_path, r#"{ "cooldown_sec": 9 }"#).unwrap();
+        let svc = ConfigService::load_or_create(&cfg_path);
+        assert_eq!(svc.snapshot().config.cooldown_sec, 9);
+        assert!(svc.snapshot().config_error.is_none());
+        assert!(dir.join("config.json.last-good").exists());
+
+        fs::write(&cfg_path, "{broken").unwrap();
+        let svc = ConfigService::load_or_create(&cfg_path);
+        let snap = svc.snapshot();
+        assert_eq!(snap.config.cooldown_sec, 9);
+        assert!(snap.config_error.is_some());
+        assert!(snap.config_error.as_deref().unwrap().contains("key must be a string"));
+        // The broken file is untouched (the user fixes it, the app does not).
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), "{broken");
+
+        // Fixing the file adopts it again and clears the error.
+        fs::write(&cfg_path, r#"{ "cooldown_sec": 7 }"#).unwrap();
+        let svc = ConfigService::load_or_create(&cfg_path);
+        assert_eq!(svc.snapshot().config.cooldown_sec, 7);
+        assert!(svc.snapshot().config_error.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
