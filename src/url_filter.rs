@@ -191,6 +191,11 @@ impl UrlDebouncer {
         }
     }
 
+    /// Updates the cooldown window (hot reload, DESIGN.md §7.2).
+    pub fn set_cooldown(&mut self, cooldown: Duration) {
+        self.cooldown = cooldown;
+    }
+
     /// Returns `true` if `url` should be opened now (and records `now`), or `false` if debounced.
     pub fn check_and_record(&mut self, url: &str, now: Instant) -> bool {
         if self.cooldown.is_zero() {
@@ -290,6 +295,23 @@ mod tests {
         assert!(!debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(5)));
         assert!(debouncer.check_and_record("https://youtu.be/xyz", t0 + Duration::from_secs(5)));
         assert!(debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn debouncer_cooldown_can_be_updated() {
+        let mut debouncer = UrlDebouncer::new(Duration::from_secs(15));
+        let t0 = Instant::now();
+        assert!(debouncer.check_and_record("https://youtu.be/abc", t0));
+        assert!(!debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(5)));
+
+        // Zero cooldown disables dedup entirely.
+        debouncer.set_cooldown(Duration::from_secs(0));
+        assert!(debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(6)));
+
+        // A longer cooldown applies from the last recorded sighting (t0).
+        debouncer.set_cooldown(Duration::from_secs(60));
+        assert!(!debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(7)));
+        assert!(debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(61)));
     }
 
     #[test]

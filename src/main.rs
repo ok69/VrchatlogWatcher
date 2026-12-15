@@ -1,67 +1,125 @@
+mod app_state;
 mod audio_control;
+mod autostart;
 mod browser;
 mod cdp;
 mod config;
+mod config_service;
+mod config_watcher;
+mod history_export;
+mod history_stats;
 mod history_store;
 mod log_watcher;
 mod metadata;
 mod models;
+mod notifications;
+mod platform;
+mod rejected_events;
+mod security;
 mod server;
+mod tray;
+mod update_checker;
 mod url_filter;
+mod url_normalizer;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::app_state::{default_app_state_path, load_app_state, save_app_state};
 use crate::audio_control::BrowserAudioController;
 use crate::cdp::CdpController;
 use crate::config::{default_config_path, Config, TabControlMode};
+use crate::config_service::ConfigService;
 use crate::history_store::{
-    default_history_path, extract_entering_room, load_history_file, MAX_HISTORY_ENTRIES,
+    default_history_path, extract_entering_room, load_history_file, trim_history,
 };
 use crate::log_watcher::{LogLine, LogWatcher};
 use crate::metadata::quick_metadata_hint;
 use crate::models::{
-    AppState, HistoryEntry, PlaybackStatusMessage, RelayUiMessage, UrlDetectedEvent,
+    AppState, HistoryEntry, PlaybackStatusMessage, RelayEvent, RelayUiMessage,
+    UrlDetectedEvent,
 };
-use crate::server::{enrich_history_metadata, persist_history, push_history_entry};
+use crate::notifications::{parse_toast_arg, NotificationKind};
+use crate::rejected_events::{
+    default_rejected_domains_path, format_unix_local, now_unix, rejection_eligible,
+    RejectedEventStore,
+};
+use crate::server::{enrich_history_metadata, persist_history, persist_rejected, push_history_entry};
+use crate::tray::{TrayCommand, TrayStatus};
 use crate::url_filter::{
-    detect_playback_outcome, validate_url, PlaybackOutcome, UrlDebouncer, UrlExtractor,
+    detect_playback_outcome, validate_url, PlaybackOutcome, RejectReason, UrlDebouncer,
+    UrlExtractor,
 };
+use crate::url_normalizer::{is_same_service_host, normalize_url};
 
-enum RelayEvent {
-    UrlDetected {
-        event: UrlDetectedEvent,
-        world_name: Option<String>,
-    },
-    PlaybackOutcome(PlaybackOutcome),
+struct CliArgs {
+    /// Keep the console visible and log to it (default on Windows is tray
+    /// residence with the console hidden).
+    console: bool,
+    /// Open the settings tab in the running instance (or start one).
+    open_settings: bool,
+    /// Ask the running instance to shut down gracefully.
+    quit: bool,
+    /// Management-UI tab to open, from a toast click (`toast:<tab>`).
+    toast_tab: Option<String>,
+    config: Option<PathBuf>,
+}
+
+fn parse_args() -> CliArgs {
+    let mut args = CliArgs {
+        console: false,
+        open_settings: false,
+        quit: false,
+        toast_tab: None,
+        config: None,
+    };
+    let mut iter = std::env::args_os().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--console" {
+            args.console = true;
+        } else if arg == "--open-settings" {
+            args.open_settings = true;
+        } else if arg == "--quit" {
+            args.quit = true;
+        } else if arg == "--config" {
+            args.config = iter.next().map(PathBuf::from);
+        } else if let Some(s) = arg.to_str() {
+            if let Some(path) = s.strip_prefix("--config=") {
+                args.config = Some(PathBuf::from(path));
+            } else if let Some(tab) = parse_toast_arg(s) {
+                args.toast_tab = Some(tab.to_string());
+            }
+        }
+    }
+    args
 }
 
 #[tokio::main]
 async fn main() {
     init_logging();
 
-    let config_path = parse_config_arg().unwrap_or_else(default_config_path);
-    let (config, created) = match Config::load_or_create(&config_path) {
-        Ok(res) => res,
-        Err(err) => {
-            error!(
-                "Failed to load or create config file {}: {err}",
-                config_path.display()
-            );
-            std::process::exit(1);
-        }
-    };
-
-    if created {
-        info!("Generated default config.json at {}", config_path.display());
-    } else {
+    let args = parse_args();
+    let config_path = args.config.clone().unwrap_or_else(default_config_path);
+    let config_existed = config_path.exists();
+    // ConfigService: invalid config falls back to defaults (the error is
+    // recorded and visible via GET /api/status) instead of exiting, and an
+    // old file is migrated with a .bak kept (DESIGN.md §7.1, §13).
+    let config_service = ConfigService::load_or_create(&config_path);
+    let snapshot = config_service.snapshot();
+    let config = snapshot.config.clone();
+    if let Some(err) = &snapshot.config_error {
+        warn!("Configuration problem, running with defaults: {err}");
+    } else if config_existed {
         info!("Loaded configuration from {}", config_path.display());
+    } else {
+        info!("Generated default config.json at {}", config_path.display());
     }
 
     let mode = match config.control_mode() {
@@ -71,6 +129,35 @@ async fn main() {
             std::process::exit(1);
         }
     };
+
+    // Single instance (Windows, DESIGN.md §3.1): a second process defers
+    // to the running one instead of starting a second server. This check
+    // runs before hiding the console so --quit/--open-settings output
+    // stays visible.
+    let _single_instance = match platform::SingleInstanceGuard::try_acquire() {
+        Some(guard) => guard,
+        None => {
+            handle_existing_instance(&args, &config).await;
+            return;
+        }
+    };
+
+    // --quit with no running instance: nothing to stop.
+    if args.quit {
+        println!("No running VrchatlogWatcher instance found.");
+        return;
+    }
+
+    // Normal Windows launch hides the console and lives in the tray;
+    // --console keeps the old console workflow.
+    if !args.console {
+        platform::hide_console_if_needed();
+    }
+
+    // Toast registration (Windows): explicit AUMID + Start Menu shortcut
+    // so toasts are delivered under the app's identity. Best effort;
+    // failures only degrade toasts to log lines.
+    notifications::ensure_toast_registration();
 
     let Some(log_dir) = config.resolve_log_dir() else {
         error!(
@@ -93,16 +180,29 @@ async fn main() {
     );
 
     let mut state = AppState::with_detailed_mode(64, config.detailed_log_mode);
+    state.config_service = config_service.clone();
+    state.csrf_token = std::sync::Arc::new(security::generate_csrf_token());
     state.history_path = Some(history_path.clone());
     state.log_dir = Some(log_dir.clone());
-    state.allowed_domains = config.allowed_domains.clone();
-    state.cooldown_sec = config.cooldown_sec;
+    state.config_path = Some(config_path.clone());
+    *state.allowed_domains.write().await = config.allowed_domains.clone();
+    state.cooldown_sec.store(config.cooldown_sec, Ordering::SeqCst);
+
+    // Rejected-domain events (DESIGN.md §5): persisted next to config.json
+    // so they survive a restart; expired events are pruned on load.
+    let rejected_domains_path = default_rejected_domains_path(&config_path);
+    {
+        let loaded = RejectedEventStore::load(&rejected_domains_path);
+        *state.rejected_store.lock().await = loaded;
+    }
+    state.rejected_domains_path = Some(rejected_domains_path);
+    state.sync_rejected_pending_count().await;
+    state.app_state_path = Some(default_app_state_path(&config_path));
 
     match load_history_file(&history_path) {
         Ok(mut loaded) => {
-            if loaded.len() > MAX_HISTORY_ENTRIES {
-                loaded.truncate(MAX_HISTORY_ENTRIES);
-            }
+            // Favorites survive the cap (§9.1).
+            trim_history(&mut loaded);
             let max_id = loaded.iter().map(|e| e.id).max().unwrap_or(0);
             state.next_history_id.store(max_id + 1, Ordering::SeqCst);
             let count = loaded.len();
@@ -116,7 +216,82 @@ async fn main() {
         }
     }
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    // Tray (Windows only; a stub on Linux). The tray thread reports menu
+    // choices back over `tray_cmd_rx` and receives icon status updates.
+    let (tray_status_tx, tray_status_rx) = std::sync::mpsc::channel::<TrayStatus>();
+    state.tray_status_tx = Some(tray_status_tx);
+    let (tray_cmd_tx, mut tray_cmd_rx) = mpsc::channel::<TrayCommand>(32);
+    let _tray_handle = tray::spawn_tray(
+        tray_status_rx,
+        tray_cmd_tx,
+        state.monitoring_active.clone(),
+        state.rejected_pending_count.clone(),
+    );
+
+    let relay_base_url = if mode == TabControlMode::LocalRelay {
+        Some(format!("http://127.0.0.1:{}", config.local_server_port))
+    } else {
+        None
+    };
+    let tray_state = state.clone();
+    let tray_base_url = relay_base_url.clone();
+    let tray_cmd_task = tokio::spawn(async move {
+        handle_tray_commands(&mut tray_cmd_rx, &tray_state, tray_base_url).await;
+    });
+
+    // Update checker (Stage 4, DESIGN.md §11): background task, 30 s
+    // after startup (when enabled) and then every `interval_hours`.
+    // Notification only; a failed check never stops log watching.
+    let update_state = state.clone();
+    let update_check_task = tokio::spawn(async move {
+        update_checker::run_update_checker_loop(update_state).await;
+    });
+
+    // Observe config changes: keep the server-side live state (allowed
+    // domains, cooldown, detailed mode) in sync and refresh the tray icon
+    // (a config error turns it red). The watcher/dispatcher subscribe to
+    // the same broadcast themselves (Stage 1 hot reload).
+    {
+        let mut config_rx = config_service.subscribe();
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                match config_rx.recv().await {
+                    Ok(generation) => {
+                        info!("Configuration updated (generation {generation})");
+                        let snap = state.config_service.snapshot();
+                        server::apply_config_snapshot(&state, &snap).await;
+                        server::push_tray_status(&state).await;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+
+    // External-edit hot reload: poll config.json for changes (DESIGN.md §7.2).
+    {
+        let svc = config_service.clone();
+        let path = config_path.clone();
+        let shutdown = state.shutdown_rx.clone();
+        tokio::spawn(async move {
+            config_watcher::run_config_watcher(
+                svc,
+                path,
+                Duration::from_secs(1),
+                Duration::from_millis(500),
+                shutdown,
+            )
+            .await;
+        });
+    }
+
+    // The dispatcher event queue is created before the server so the
+    // allow API's `AppState` copy already carries the sender: the allow
+    // handler reprocesses just-allowed URLs through this queue.
+    let (event_tx, event_rx) = mpsc::channel::<RelayEvent>(128);
+    state.event_tx = Some(event_tx.clone());
 
     let server_handle = if mode == TabControlMode::LocalRelay {
         let listener = match server::bind_local_server(config.local_server_port).await {
@@ -135,8 +310,12 @@ async fn main() {
             .unwrap_or_else(|_| format!("127.0.0.1:{}", config.local_server_port));
         info!("Local relay server listening at http://{local_addr}/");
 
-        let router = server::build_router(state.clone());
-        let mut server_shutdown = shutdown_rx.clone();
+        let bound_port = listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(config.local_server_port);
+        let router = server::build_router(state.clone(), bound_port);
+        let mut server_shutdown = state.shutdown_rx.clone();
         Some(tokio::spawn(async move {
             let graceful = axum::serve(listener, router).with_graceful_shutdown(async move {
                 while !*server_shutdown.borrow() {
@@ -153,21 +332,91 @@ async fn main() {
         None
     };
 
-    let (event_tx, event_rx) = mpsc::channel::<RelayEvent>(128);
+    // First launch: open the management UI once to introduce the settings
+    // (DESIGN.md §4). Only when the local server exists to serve it.
+    if mode == TabControlMode::LocalRelay {
+        maybe_open_first_launch_ui(&config, &config_path, &relay_base_url);
+    }
+    if args.open_settings {
+        open_relay_page(&state, &relay_base_url, Some("settings"));
+    }
+    // Toast click (`toast:<tab>`): open the management UI at that tab.
+    if let Some(tab) = &args.toast_tab {
+        open_relay_page(&state, &relay_base_url, Some(tab));
+    }
 
-    let watcher_config = config.clone();
-    let watcher_shutdown = shutdown_rx.clone();
+    // A config problem at startup is a monitoring error (§6): notify once
+    // so the user notices even if the tray icon's warning is missed.
+    if let Some(err) = &snapshot.config_error {
+        let state = state.clone();
+        let err = err.clone();
+        tokio::spawn(async move {
+            let settings = state.config_service.snapshot().config.notifications.clone();
+            state
+                .notifier
+                .notify(
+                    &settings,
+                    NotificationKind::MonitoringError,
+                    "config",
+                    "設定ファイルに問題があります",
+                    &err,
+                )
+                .await;
+        });
+    }
+
+    let watcher_config_service = config_service.clone();
+    let watcher_monitoring = state.monitoring_active.clone();
+    let watcher_shutdown = state.shutdown_rx.clone();
     let watcher_handle = tokio::task::spawn_blocking(move || {
-        run_log_watcher_loop(log_dir, watcher_config, event_tx, watcher_shutdown);
+        run_log_watcher_loop(
+            log_dir,
+            watcher_config_service,
+            watcher_monitoring,
+            event_tx,
+            watcher_shutdown,
+        );
     });
 
-    let dispatch_handle = tokio::spawn(run_dispatcher(config, mode, state, event_rx));
+    let dispatch_handle = tokio::spawn(run_dispatcher(
+        config_service.clone(),
+        state.clone(),
+        event_rx,
+    ));
 
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        warn!("Failed to listen for Ctrl+C: {err}");
+    // Shutdown comes from Ctrl+C, the tray menu, or POST /api/shutdown.
+    {
+        let mut shutdown_rx = state.shutdown_rx.clone();
+        tokio::select! {
+            _ = async {
+                match tokio::signal::ctrl_c().await {
+                    Ok(()) => {}
+                    Err(err) => {
+                        warn!("Failed to listen for Ctrl+C: {err}");
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {
+                info!("Shutdown signal received (Ctrl+C), stopping...");
+            }
+            _ = async {
+                loop {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    if shutdown_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            } => {
+                info!("Shutdown requested, stopping...");
+            }
+        }
     }
-    info!("Shutdown signal received, stopping...");
-    let _ = shutdown_tx.send(true);
+    let _ = state.shutdown_tx.send(true);
+    tray::request_tray_exit();
+    tray_cmd_task.abort();
+    update_check_task.abort();
 
     let _ = watcher_handle.await;
     let _ = dispatch_handle.await;
@@ -178,27 +427,178 @@ async fn main() {
     info!("Shutdown complete.");
 }
 
+/// Handles a second process (Windows single-instance, DESIGN.md §3.1):
+/// `--quit` asks the running server to shut down; otherwise the running
+/// instance's management UI is opened and this process exits.
+async fn handle_existing_instance(args: &CliArgs, config: &Config) {
+    let base = format!("http://127.0.0.1:{}", config.local_server_port);
+    if args.quit {
+        match request_running_shutdown(&base).await {
+            Ok(()) => println!("Shutdown requested from the running instance."),
+            Err(err) => {
+                eprintln!("Could not ask the running instance to quit: {err}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    let url = if args.open_settings {
+        format!("{base}/?tab=settings")
+    } else if let Some(tab) = &args.toast_tab {
+        // Toast click: the running instance opens the matching tab (§6).
+        format!("{base}/?tab={tab}")
+    } else {
+        format!("{base}/")
+    };
+    match browser::open_url(&config.browser_command, &url) {
+        Ok(()) => println!("Opened {url} (an instance is already running)."),
+        Err(err) => {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Fetches the CSRF token from the running server's relay page and posts
+/// `POST /api/shutdown` (coordinator decision: no named pipe; the local
+/// HTTP server is the IPC channel).
+async fn request_running_shutdown(base: &str) -> Result<(), String> {
+    let client = reqwest::Client::new();
+    let html = client
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+    let marker = "name=\"csrf-token\" content=\"";
+    let start = html
+        .find(marker)
+        .ok_or_else(|| "CSRF token not found on the relay page".to_string())?
+        + marker.len();
+    let end = html[start..]
+        .find('"')
+        .ok_or_else(|| "Malformed CSRF token on the relay page".to_string())?
+        + start;
+    let token = &html[start..end];
+    let resp = client
+        .post(format!("{base}/api/shutdown"))
+        .header("X-CSRF-Token", token)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!("server replied {}", resp.status()))
+    }
+}
+
+/// First-launch guidance (DESIGN.md §4): open the settings tab once and
+/// record it in `app_state.json` so it never repeats.
+fn maybe_open_first_launch_ui(
+    config: &Config,
+    config_path: &std::path::Path,
+    relay_base_url: &Option<String>,
+) {
+    if !config.ui.open_on_first_launch {
+        return;
+    }
+    let app_state_path = default_app_state_path(config_path);
+    let mut app_state = load_app_state(&app_state_path);
+    if app_state.first_launch_shown {
+        return;
+    }
+    if let Some(base) = relay_base_url {
+        let url = format!("{base}/?tab=settings");
+        match browser::open_url(&config.browser_command, &url) {
+            Ok(()) => info!("Opened first-launch guidance ({url})"),
+            Err(err) => warn!("Could not open first-launch guidance: {err}"),
+        }
+    }
+    app_state.first_launch_shown = true;
+    if let Err(err) = save_app_state(&app_state_path, &app_state) {
+        warn!("Could not save app state {}: {err}", app_state_path.display());
+    }
+}
+
+/// Opens the relay page (optionally at one management-UI tab) in the
+/// default browser. No-op with a warning when the local server is not
+/// running (cdp / new_tab modes).
+fn open_relay_page(state: &AppState, base: &Option<String>, tab: Option<&str>) {
+    let Some(base) = base else {
+        warn!("Local relay server is not running in this mode; cannot open management UI");
+        return;
+    };
+    let url = match tab {
+        Some(tab) => format!("{base}/?tab={tab}"),
+        None => format!("{base}/"),
+    };
+    let browser_command = state
+        .config_service
+        .snapshot()
+        .config
+        .browser_command
+        .clone();
+    if let Err(err) = browser::open_url(&browser_command, &url) {
+        warn!("Failed to open {url}: {err}");
+    }
+}
+
+async fn handle_tray_commands(
+    rx: &mut mpsc::Receiver<TrayCommand>,
+    state: &AppState,
+    relay_base_url: Option<String>,
+) {
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            TrayCommand::OpenRelay => open_relay_page(state, &relay_base_url, None),
+            TrayCommand::OpenSettings => {
+                open_relay_page(state, &relay_base_url, Some("settings"))
+            }
+            TrayCommand::OpenRejected => {
+                open_relay_page(state, &relay_base_url, Some("rejected"))
+            }
+            TrayCommand::OpenInfo => {
+                open_relay_page(state, &relay_base_url, Some("info"))
+            }
+            TrayCommand::CheckUpdate => {
+                // Stage 4: run a manual check, then show the result in
+                // the info tab. The check runs on its own task so a slow
+                // network never blocks other tray commands; a manual
+                // check never re-sends the toast (the UI shows the state).
+                let st = state.clone();
+                let url = relay_base_url.clone();
+                tokio::spawn(async move {
+                    update_checker::run_update_check(&st, true).await;
+                    open_relay_page(&st, &url, Some("info"));
+                });
+            }
+            TrayCommand::ToggleMonitoring => {
+                let paused = state.monitoring_active.load(Ordering::SeqCst);
+                state.monitoring_active.store(!paused, Ordering::SeqCst);
+                let _ = state.ui_tx.send(state.status_changed_message());
+                server::push_tray_status(state).await;
+                info!(
+                    "Monitoring {} from tray",
+                    if paused { "resumed" } else { "paused" }
+                );
+            }
+            TrayCommand::Quit => {
+                info!("Quit requested from tray");
+                let _ = state.shutdown_tx.send(true);
+            }
+        }
+    }
+}
+
 fn init_logging() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
         .init();
-}
-
-fn parse_config_arg() -> Option<PathBuf> {
-    let mut args = std::env::args_os().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--config" {
-            return args.next().map(PathBuf::from);
-        }
-        if let Some(s) = arg.to_str() {
-            if let Some(path) = s.strip_prefix("--config=") {
-                return Some(PathBuf::from(path));
-            }
-        }
-    }
-    None
 }
 
 fn current_local_datetime() -> String {
@@ -223,46 +623,123 @@ fn current_local_datetime() -> String {
     }
 }
 
+/// Applies a fresh config snapshot to the watcher loop's live state
+/// (DESIGN.md §7.2). Immediate items (allowed_domains, cooldown) take
+/// effect at once; re-initialisation items (log_dir, poll/file-check
+/// intervals) rebuild or retime the loop.
+fn apply_watcher_config(
+    current: &mut Config,
+    new_config: &Config,
+    watcher: &mut LogWatcher,
+    debouncer: &mut UrlDebouncer,
+    poll_interval: &mut Duration,
+    file_check_interval: &mut Duration,
+    current_log_dir: &mut PathBuf,
+) {
+    if new_config.cooldown_sec != current.cooldown_sec {
+        debouncer.set_cooldown(Duration::from_secs(new_config.cooldown_sec));
+    }
+    if new_config.poll_interval_ms != current.poll_interval_ms {
+        *poll_interval = Duration::from_millis(new_config.poll_interval_ms.max(10));
+    }
+    if new_config.file_check_interval_sec != current.file_check_interval_sec {
+        *file_check_interval =
+            Duration::from_secs(new_config.file_check_interval_sec.max(1));
+    }
+    if let Some(new_dir) = new_config.resolve_log_dir() {
+        if new_dir != *current_log_dir {
+            info!(
+                "log_dir changed ({} -> {}); recreating log watcher",
+                current_log_dir.display(),
+                new_dir.display()
+            );
+            *watcher = LogWatcher::new(new_dir.clone());
+            watcher.initialize();
+            *current_log_dir = new_dir;
+        }
+    }
+    *current = new_config.clone();
+}
+
 fn run_log_watcher_loop(
-    log_dir: PathBuf,
-    config: Config,
+    initial_log_dir: PathBuf,
+    config_service: ConfigService,
+    monitoring_active: Arc<std::sync::atomic::AtomicBool>,
     event_tx: mpsc::Sender<RelayEvent>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    let poll_interval = Duration::from_millis(config.poll_interval_ms.max(10));
-    let file_check_interval = Duration::from_secs(config.file_check_interval_sec.max(1));
+    let mut config = config_service.snapshot().config.clone();
+    let mut config_rx = config_service.subscribe();
+    let mut current_log_dir = initial_log_dir.clone();
+    let mut poll_interval = Duration::from_millis(config.poll_interval_ms.max(10));
+    let mut file_check_interval = Duration::from_secs(config.file_check_interval_sec.max(1));
 
-    let mut watcher = LogWatcher::new(log_dir);
+    let mut watcher = LogWatcher::new(initial_log_dir);
     watcher.initialize();
 
     let extractor = UrlExtractor::new();
     let mut debouncer = UrlDebouncer::new(Duration::from_secs(config.cooldown_sec));
     let mut current_world: Option<String> = None;
     let mut last_file_check = Instant::now();
+    let mut pause_logged = false;
 
     while !*shutdown_rx.borrow() {
+        // Pick up config changes without blocking the loop.
+        loop {
+            match config_rx.try_recv() {
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                    let new_config = config_service.snapshot().config.clone();
+                    apply_watcher_config(
+                        &mut config,
+                        &new_config,
+                        &mut watcher,
+                        &mut debouncer,
+                        &mut poll_interval,
+                        &mut file_check_interval,
+                        &mut current_log_dir,
+                    );
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::broadcast::error::TryRecvError::Closed) => break,
+            }
+        }
+
+        // Pause suspends URL detection only: offsets keep advancing so a
+        // resume sees only fresh lines.
+        let paused = !monitoring_active.load(Ordering::SeqCst);
+        if paused && !pause_logged {
+            info!("Monitoring paused; URL detection suspended");
+            pause_logged = true;
+        } else if !paused {
+            pause_logged = false;
+        }
+
         if last_file_check.elapsed() >= file_check_interval {
             let drained = watcher.check_for_newer_file();
+            if !paused {
+                process_lines(
+                    drained,
+                    &extractor,
+                    &config.allowed_domains,
+                    &mut debouncer,
+                    &mut current_world,
+                    &event_tx,
+                );
+            }
+            last_file_check = Instant::now();
+        }
+
+        let lines = watcher.poll_lines();
+        if !paused {
             process_lines(
-                drained,
+                lines,
                 &extractor,
                 &config.allowed_domains,
                 &mut debouncer,
                 &mut current_world,
                 &event_tx,
             );
-            last_file_check = Instant::now();
         }
-
-        let lines = watcher.poll_lines();
-        process_lines(
-            lines,
-            &extractor,
-            &config.allowed_domains,
-            &mut debouncer,
-            &mut current_world,
-            &event_tx,
-        );
 
         std::thread::sleep(poll_interval);
     }
@@ -284,10 +761,40 @@ fn process_lines(
         if let Some(raw_url) = extractor.extract(&line.content) {
             match validate_url(&raw_url, allowed_domains) {
                 Ok(valid_url) => {
-                    if !debouncer.check_and_record(&valid_url, Instant::now()) {
+                    let norm = normalize_url(&valid_url);
+                    // Re-validate the canonical URL (§8): normalization
+                    // must not smuggle in a host outside the allow-list.
+                    // A same-service host alias (youtu.be ->
+                    // www.youtube.com) is trusted because the mapping is
+                    // hardcoded in the normalizer.
+                    let canonical_ok = match validate_url(&norm.canonical_url, allowed_domains)
+                    {
+                        Ok(_) => true,
+                        Err(RejectReason::DomainNotAllowed(_)) => {
+                            let canon_host = url::Url::parse(&norm.canonical_url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_string));
+                            let orig_host = url::Url::parse(&valid_url)
+                                .ok()
+                                .and_then(|u| u.host_str().map(str::to_string));
+                            matches!((canon_host, orig_host), (Some(c), Some(o)) if is_same_service_host(&o, &c))
+                        }
+                        Err(_) => false,
+                    };
+                    if !canonical_ok {
+                        warn!(
+                            "Rejected URL '{raw_url}' from {}:{} (normalized form is outside allowed_domains)",
+                            line.source_file, line.line_number
+                        );
+                        continue;
+                    }
+
+                    // Cooldown is keyed by content_key (§8), so spelling
+                    // variants of the same video share one window.
+                    if !debouncer.check_and_record(&norm.content_key, Instant::now()) {
                         debug!(
-                            "Debounced duplicate URL within cooldown: {} ({}:{})",
-                            valid_url, line.source_file, line.line_number
+                            "Debounced duplicate content within cooldown: {} ({}:{})",
+                            norm.content_key, line.source_file, line.line_number
                         );
                         continue;
                     }
@@ -309,6 +816,24 @@ fn process_lines(
                     continue;
                 }
                 Err(reason) => {
+                    // A domain rejection is kept as a rejected-domain event
+                    // (§5.1) when it is eligible for one-click allow;
+                    // other rejections stay a log warning only.
+                    if let RejectReason::DomainNotAllowed(host) = &reason {
+                        if rejection_eligible(&raw_url).as_deref() == Some(host.as_str()) {
+                            if event_tx
+                                .blocking_send(RelayEvent::RejectedUrl {
+                                    url: raw_url.clone(),
+                                    host: host.clone(),
+                                    world_name: current_world.clone(),
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                     warn!(
                         "Rejected URL '{raw_url}' from {}:{} ({reason})",
                         line.source_file, line.line_number
@@ -336,6 +861,7 @@ async fn publish_status(state: &AppState, status: &str, browser_muted: bool) {
     };
     *state.latest_status.write().await = Some(msg.clone());
     let _ = state.status_tx.send(msg);
+    server::push_tray_status(state).await;
 }
 
 async fn update_history_playback_status(
@@ -360,15 +886,42 @@ async fn update_history_playback_status(
     }
 }
 
+/// Applies a fresh config snapshot to the dispatcher's live state
+/// (DESIGN.md §7.2): browser_command / cdp_endpoint / tab_control_mode
+/// take effect from the next dispatch; the audio controller keeps its
+/// last-applied mute so a shutdown restore still works after a change.
+fn apply_dispatcher_config(
+    live: &mut Config,
+    new_config: &Config,
+    mode: &mut TabControlMode,
+    cdp: &mut CdpController,
+    audio: &mut BrowserAudioController,
+) {
+    if new_config.browser_command != live.browser_command {
+        audio.update_browser_command(&new_config.browser_command);
+    }
+    if new_config.cdp_endpoint != live.cdp_endpoint {
+        cdp.set_endpoint(new_config.cdp_endpoint.clone());
+    }
+    if let Ok(m) = new_config.control_mode() {
+        *mode = m;
+    }
+    *live = new_config.clone();
+}
+
 async fn run_dispatcher(
-    config: Config,
-    mode: TabControlMode,
+    config_service: ConfigService,
     state: AppState,
     mut event_rx: mpsc::Receiver<RelayEvent>,
 ) {
-    let mut cdp = CdpController::new(config.cdp_endpoint.clone());
-    let mut audio = BrowserAudioController::new(&config.browser_command);
-    if config.auto_mute_browser {
+    let mut live_config = config_service.snapshot().config.clone();
+    let mut config_rx = config_service.subscribe();
+    let mut mode = live_config
+        .control_mode()
+        .unwrap_or(TabControlMode::LocalRelay);
+    let mut cdp = CdpController::new(live_config.cdp_endpoint.clone());
+    let mut audio = BrowserAudioController::new(&live_config.browser_command);
+    if live_config.auto_mute_browser {
         info!(
             "Browser auto-mute enabled (target processes: {:?})",
             audio.target_process_names()
@@ -388,6 +941,21 @@ async fn run_dispatcher(
         let next_recheck = mute_rechecks.front().copied();
 
         tokio::select! {
+            config_result = config_rx.recv() => {
+                match config_result {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let new_config = config_service.snapshot().config.clone();
+                        apply_dispatcher_config(
+                            &mut live_config,
+                            &new_config,
+                            &mut mode,
+                            &mut cdp,
+                            &mut audio,
+                        );
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
+            }
             maybe_event = event_rx.recv() => {
                 let Some(relay_event) = maybe_event else {
                     break;
@@ -399,6 +967,22 @@ async fn run_dispatcher(
                             "Detected URL: {} [source={}:{}]",
                             event.url, event.source_file, event.line_number
                         );
+                        // Video-changed toast (§6): off by default; the
+                        // notifier itself gates on the settings, and the
+                        // send is async so the dispatch never blocks.
+                        {
+                            let settings = live_config.notifications.clone();
+                            state
+                                .notifier
+                                .notify(
+                                    &settings,
+                                    NotificationKind::VideoChanged,
+                                    &event.url,
+                                    "動画が切り替わりました",
+                                    &event.url,
+                                )
+                                .await;
+                        }
                         last_url_at = Some(Instant::now());
                         last_outcome = None;
                         mute_rechecks.clear();
@@ -407,17 +991,25 @@ async fn run_dispatcher(
                         let entry_id = state.next_history_id.fetch_add(1, Ordering::SeqCst);
                         active_history_id = Some(entry_id);
 
-                        let entry = HistoryEntry {
-                            id: entry_id,
-                            url: event.url.clone(),
-                            source_file: event.source_file.clone(),
-                            line_number: event.line_number,
-                            detected_at: current_local_datetime(),
-                            playback_status: "loading".to_string(),
-                            browser_muted: current_muted,
+                        // The browser opens the original URL (event.url);
+                        // the canonical URL is used for metadata and
+                        // history display only (§8, coordinator decision).
+                        let norm = normalize_url(&event.url);
+                        let entry = HistoryEntry::new(
+                            entry_id,
+                            event.url.clone(),
+                            event.source_file.clone(),
+                            event.line_number,
+                            current_local_datetime(),
+                            "loading".to_string(),
+                            current_muted,
                             world_name,
-                            metadata: quick_metadata_hint(&event.url),
-                        };
+                            quick_metadata_hint(&norm.canonical_url),
+                        );
+                        // Metadata is fetched for the canonical URL so the
+                        // same video always gets the same result (§8).
+                        // Computed before `entry` is moved into history.
+                        let enrich_url = entry.metadata_url().to_string();
 
                         match mode {
                             TabControlMode::LocalRelay => {
@@ -434,10 +1026,10 @@ async fn run_dispatcher(
 
                                 if active_clients == 0 && !recently_launched {
                                     let relay_url =
-                                        format!("http://127.0.0.1:{}/", config.local_server_port);
+                                        format!("http://127.0.0.1:{}/", live_config.local_server_port);
                                     info!("No active relay tab connected; opening {relay_url}");
                                     if let Err(err) =
-                                        browser::open_url(&config.browser_command, &relay_url)
+                                        browser::open_url(&live_config.browser_command, &relay_url)
                                     {
                                         error!("{err}");
                                     } else {
@@ -448,9 +1040,9 @@ async fn run_dispatcher(
                                 push_history_entry(&state, entry).await;
                                 publish_status(&state, "loading", current_muted).await;
 
-                                if state.detailed_log_mode.load(Ordering::SeqCst) {
+                                if live_config.detailed_log_mode {
                                     let st = state.clone();
-                                    let target_url = event.url.clone();
+                                    let target_url = enrich_url.clone();
                                     tokio::spawn(async move {
                                         enrich_history_metadata(st, entry_id, target_url).await;
                                     });
@@ -463,10 +1055,63 @@ async fn run_dispatcher(
                             }
                             TabControlMode::NewTab => {
                                 if let Err(err) =
-                                    browser::open_url(&config.browser_command, &event.url)
+                                    browser::open_url(&live_config.browser_command, &event.url)
                                 {
                                     error!("{err}");
                                 }
+                            }
+                        }
+                    }
+                    RelayEvent::RejectedUrl {
+                        url,
+                        host,
+                        world_name,
+                    } => {
+                        // Record the rejection (§5.1): aggregate per host,
+                        // persist, push the WS events, and toast unless the
+                        // host is on the suppression list.
+                        let now = now_unix();
+                        let outcome = {
+                            let mut store = state.rejected_store.lock().await;
+                            store.record(&url, world_name, now, format_unix_local(now))
+                        };
+                        if let Some(outcome) = outcome {
+                            state.sync_rejected_pending_count().await;
+                            persist_rejected(&state).await;
+                            let pending_count =
+                                state.rejected_pending_count.load(Ordering::SeqCst);
+                            let _ = state.ui_tx.send(RelayUiMessage::RejectedDomain {
+                                event: outcome.event.clone(),
+                                pending_count,
+                            });
+                            server::broadcast_status_changed(&state).await;
+                            if outcome.is_new {
+                                info!(
+                                    "New rejected domain {host} (pending={pending_count})"
+                                );
+                            } else {
+                                info!(
+                                    "Rejected URL from {host} ({} detection(s), pending={pending_count})",
+                                    outcome.event.count
+                                );
+                            }
+                            if !outcome.suppressed {
+                                let settings = live_config.notifications.clone();
+                                let title = format!("拒否ドメインを検出: {host}");
+                                let body = format!(
+                                    "{host} の動画 URL を検出しました（{}件）",
+                                    outcome.event.count
+                                );
+                                state
+                                    .notifier
+                                    .notify(
+                                        &settings,
+                                        NotificationKind::RejectedDomain,
+                                        &host,
+                                        &title,
+                                        &body,
+                                    )
+                                    .await;
                             }
                         }
                     }
@@ -487,7 +1132,7 @@ async fn run_dispatcher(
                                 info!("VRChat playback succeeded");
 
                                 let mut muted = false;
-                                if config.auto_mute_browser {
+                                if live_config.auto_mute_browser {
                                     match audio.set_muted(true) {
                                         Ok(count) => {
                                             info!("Muted browser audio ({count} session(s))");
@@ -519,7 +1164,39 @@ async fn run_dispatcher(
                                 last_outcome = Some(PlaybackOutcome::Failed);
                                 info!("VRChat playback failed");
 
-                                if config.auto_mute_browser {
+                                // Playback-failed toast (§6), deduped per URL.
+                                {
+                                    let failed_url = {
+                                        let latest = state.latest_event.read().await;
+                                        latest
+                                            .as_ref()
+                                            .map(|e| e.url.clone())
+                                            .unwrap_or_default()
+                                    };
+                                    let target = if failed_url.is_empty() {
+                                        "playback".to_string()
+                                    } else {
+                                        failed_url.clone()
+                                    };
+                                    let body = if failed_url.is_empty() {
+                                        "動画の再生に失敗しました".to_string()
+                                    } else {
+                                        failed_url
+                                    };
+                                    let settings = live_config.notifications.clone();
+                                    state
+                                        .notifier
+                                        .notify(
+                                            &settings,
+                                            NotificationKind::PlaybackFailed,
+                                            &target,
+                                            "再生に失敗しました",
+                                            &body,
+                                        )
+                                        .await;
+                                }
+
+                                if live_config.auto_mute_browser {
                                     match audio.set_muted(false) {
                                         Ok(count) => {
                                             info!("Unmuted browser audio ({count} session(s))");
@@ -548,7 +1225,7 @@ async fn run_dispatcher(
                 }
             }, if next_recheck.is_some() => {
                 mute_rechecks.pop_front();
-                if config.auto_mute_browser && last_outcome == Some(PlaybackOutcome::Succeeded) {
+                if live_config.auto_mute_browser && last_outcome == Some(PlaybackOutcome::Succeeded) {
                     if let Err(err) = audio.set_muted(true) {
                         debug!("Browser mute recheck failed: {err}");
                     }
@@ -557,11 +1234,251 @@ async fn run_dispatcher(
         }
     }
 
-    if config.auto_mute_browser && audio.last_applied_mute() == Some(true) {
+    if live_config.auto_mute_browser && audio.last_applied_mute() == Some(true) {
         if let Err(err) = audio.set_muted(false) {
             warn!("Failed to restore browser unmute on shutdown: {err}");
         } else {
             info!("Restored browser audio (unmuted) on shutdown.");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("vrchat_main_{name}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_config(log_dir: &PathBuf) -> Config {
+        Config {
+            log_dir: log_dir.display().to_string(),
+            poll_interval_ms: 50,
+            file_check_interval_sec: 1,
+            cooldown_sec: 0,
+            allowed_domains: vec!["example.com".to_string()],
+            ..Config::default()
+        }
+    }
+
+    fn append_line(path: &PathBuf, line: &str) {
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(line.as_bytes()).unwrap();
+        f.write_all(b"\n").unwrap();
+        f.flush().unwrap();
+    }
+
+    fn start_watcher(
+        log_dir: PathBuf,
+        service: ConfigService,
+        monitoring: Arc<AtomicBool>,
+    ) -> (
+        mpsc::Receiver<RelayEvent>,
+        watch::Sender<bool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (event_tx, event_rx) = mpsc::channel::<RelayEvent>(32);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let handle = std::thread::spawn(move || {
+            run_log_watcher_loop(log_dir, service, monitoring, event_tx, shutdown_rx);
+        });
+        (event_rx, shutdown_tx, handle)
+    }
+
+    #[tokio::test]
+    async fn watcher_follows_config_pause_and_log_dir() {
+        let dir = temp_dir("watcher");
+        let log_dir = dir.join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join("output_log_2026-12-15_20-00-00.txt");
+        fs::write(&log_path, "boot line\n").unwrap();
+
+        let service = ConfigService::from_config(test_config(&log_dir));
+        let monitoring = Arc::new(AtomicBool::new(true));
+        let (mut event_rx, shutdown_tx, handle) =
+            start_watcher(log_dir.clone(), service.clone(), monitoring.clone());
+        // Let the watcher thread initialize (seek to EOF) before appending,
+        // otherwise the first line can be swallowed as history.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        // A fresh URL is detected.
+        append_line(
+            &log_path,
+            "[AVProVideo] Opening https://example.com/watch?v=first",
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            RelayEvent::UrlDetected { event, .. } => {
+                assert!(event.url.contains("example.com"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Pause: URLs are no longer detected (offsets keep advancing).
+        monitoring.store(false, Ordering::SeqCst);
+        append_line(
+            &log_path,
+            "[AVProVideo] Opening https://example.com/watch?v=paused",
+        );
+        let none = tokio::time::timeout(Duration::from_millis(600), event_rx.recv()).await;
+        assert!(none.is_err(), "paused watcher must not emit events");
+
+        // Resume: new URLs are detected again; the paused one is gone.
+        monitoring.store(true, Ordering::SeqCst);
+        append_line(
+            &log_path,
+            "[AVProVideo] Opening https://example.com/watch?v=resumed",
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            RelayEvent::UrlDetected { event, .. } => {
+                assert!(event.url.contains("watch?v=resumed"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Config change: a domain removed from the allow-list stops
+        // matching, and a newly allowed domain starts matching.
+        let mut cfg = service.snapshot().config.clone();
+        cfg.allowed_domains = vec!["other.com".to_string()];
+        service.save(cfg).await.unwrap();
+        // Let the watcher loop pick up the new snapshot before appending,
+        // so the blocked URL is judged against the new allow-list.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        append_line(
+            &log_path,
+            "[AVProVideo] Opening https://example.com/watch?v=blocked",
+        );
+        append_line(
+            &log_path,
+            "[AVProVideo] Opening https://other.com/watch?v=allowed",
+        );
+        // Stage 2: the blocked URL is reported as a rejected-domain event
+        // (for the rejected-domains tab) instead of being silently dropped.
+        let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            RelayEvent::RejectedUrl { url, host, .. } => {
+                assert!(url.contains("example.com/watch?v=blocked"));
+                assert_eq!(host, "example.com");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            RelayEvent::UrlDetected { event, .. } => {
+                assert!(event.url.contains("other.com"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // log_dir change: the watcher recreates itself on the new dir.
+        let new_log_dir = dir.join("logs2");
+        fs::create_dir_all(&new_log_dir).unwrap();
+        let new_log_path = new_log_dir.join("output_log_2026-12-15_21-00-00.txt");
+        fs::write(&new_log_path, "boot line 2\n").unwrap();
+        let mut cfg = service.snapshot().config.clone();
+        cfg.log_dir = new_log_dir.display().to_string();
+        service.save(cfg).await.unwrap();
+        // Give the loop a file-check cycle to pick up the new directory.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        append_line(
+            &new_log_path,
+            "[AVProVideo] Opening https://other.com/watch?v=newdir",
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            RelayEvent::UrlDetected { event, .. } => {
+                assert!(event.url.contains("watch?v=newdir"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let _ = shutdown_tx.send(true);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_dispatcher_config_updates_live_settings() {
+        let mut live = Config::default();
+        let mut mode = TabControlMode::LocalRelay;
+        let mut cdp = CdpController::new("http://127.0.0.1:9222".to_string());
+        let mut audio = BrowserAudioController::new("");
+
+        let mut new_config = Config::default();
+        new_config.browser_command = r"C:\Tools\Other.EXE".to_string();
+        new_config.cdp_endpoint = "http://127.0.0.1:9223".to_string();
+        new_config.tab_control_mode = "cdp".to_string();
+        new_config.cooldown_sec = 42;
+
+        apply_dispatcher_config(&mut live, &new_config, &mut mode, &mut cdp, &mut audio);
+        assert_eq!(mode, TabControlMode::Cdp);
+        assert_eq!(cdp.endpoint(), "http://127.0.0.1:9223");
+        assert_eq!(audio.target_process_names(), ["other.exe"]);
+        assert_eq!(live.cooldown_sec, 42);
+    }
+
+    #[test]
+    fn apply_watcher_config_recreates_watcher_on_log_dir_change() {
+        let dir = temp_dir("applywatcher");
+        let dir_a = dir.join("a");
+        let dir_b = dir.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+
+        let mut current = Config {
+            log_dir: dir_a.display().to_string(),
+            ..Config::default()
+        };
+        let mut watcher = LogWatcher::new(dir_a.clone());
+        let mut debouncer = UrlDebouncer::new(Duration::from_secs(15));
+        let mut poll = Duration::from_millis(300);
+        let mut file_check = Duration::from_secs(3);
+        let mut current_dir = dir_a.clone();
+
+        let mut new_config = current.clone();
+        new_config.log_dir = dir_b.display().to_string();
+        new_config.cooldown_sec = 5;
+        new_config.poll_interval_ms = 50;
+        apply_watcher_config(
+            &mut current,
+            &new_config,
+            &mut watcher,
+            &mut debouncer,
+            &mut poll,
+            &mut file_check,
+            &mut current_dir,
+        );
+        assert_eq!(current_dir, dir_b);
+        assert_eq!(poll, Duration::from_millis(50));
+        assert_eq!(current.cooldown_sec, 5);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

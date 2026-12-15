@@ -15,6 +15,13 @@ impl BrowserAudioController {
         }
     }
 
+    /// Re-derives target process names from a new `browser_command`
+    /// (hot reload, DESIGN.md §7.2). The last applied mute state is kept,
+    /// so a browser muted before the change is still restored on shutdown.
+    pub fn update_browser_command(&mut self, browser_command: &str) {
+        self.target_process_names = resolve_target_browser_names(browser_command);
+    }
+
     /// Sets the mute state on all matching browser audio sessions.
     /// Returns the number of updated audio sessions.
     pub fn set_muted(&mut self, muted: bool) -> Result<usize, String> {
@@ -282,5 +289,18 @@ mod tests {
     fn explicit_browser_command_overrides_default_list() {
         let names = resolve_target_browser_names(r"C:\Tools\MyBrowser.EXE");
         assert_eq!(names, vec!["mybrowser.exe".to_string()]);
+    }
+
+    #[test]
+    fn update_browser_command_recomputes_targets_keeping_mute_state() {
+        let mut ctrl = BrowserAudioController::new(r"C:\Tools\MyBrowser.EXE");
+        assert_eq!(ctrl.target_process_names(), ["mybrowser.exe"]);
+        // set_muted is a no-op returning 0 off Windows but records state.
+        assert_eq!(ctrl.set_muted(true).unwrap(), 0);
+        assert_eq!(ctrl.last_applied_mute(), Some(true));
+
+        ctrl.update_browser_command(r"C:\Tools\Other.EXE");
+        assert_eq!(ctrl.target_process_names(), ["other.exe"]);
+        assert_eq!(ctrl.last_applied_mute(), Some(true));
     }
 }

@@ -37,6 +37,21 @@ impl CdpController {
         }
     }
 
+    /// Current endpoint (test helper).
+    #[cfg(test)]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Switches the CDP endpoint (hot reload, DESIGN.md §7.2). The tracked
+    /// tab belongs to the old endpoint, so it is forgotten.
+    pub fn set_endpoint(&mut self, endpoint: String) {
+        if endpoint != self.endpoint {
+            self.endpoint = endpoint;
+            self.managed_tab_id = None;
+        }
+    }
+
     /// Navigates the tracked CDP tab to `target_url`, or creates a new tab if none is active.
     pub async fn navigate(&mut self, target_url: &str) -> Result<(), String> {
         let base = Url::parse(self.endpoint.trim())
@@ -375,5 +390,16 @@ mod tests {
         assert_eq!(mock.created_urls.lock().unwrap().len(), 2);
 
         server.abort();
+    }
+
+    #[test]
+    fn set_endpoint_updates_endpoint() {
+        let mut cdp = CdpController::new("http://127.0.0.1:9222".to_string());
+        assert_eq!(cdp.endpoint(), "http://127.0.0.1:9222");
+        cdp.set_endpoint("http://127.0.0.1:9223".to_string());
+        assert_eq!(cdp.endpoint(), "http://127.0.0.1:9223");
+        // Same value again is a no-op.
+        cdp.set_endpoint("http://127.0.0.1:9223".to_string());
+        assert_eq!(cdp.endpoint(), "http://127.0.0.1:9223");
     }
 }
