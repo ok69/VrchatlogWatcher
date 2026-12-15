@@ -904,6 +904,9 @@ mod tests {
         let mut state = AppState::with_detailed_mode(16, false);
         state.config_service =
             crate::config_service::ConfigService::from_config(Config::default());
+        // Disabled notifier: the update-check test must not fire a real
+        // WinRT toast from the test process (Windows).
+        state.notifier = Arc::new(crate::notifications::Notifier::disabled());
         state.update_api_base = api_base;
         state.app_state_path = Some(app_state_path);
         state

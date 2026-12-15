@@ -185,14 +185,46 @@ pub fn parse_toast_arg(arg: &str) -> Option<&str> {
 
 /// Deduplicating notification sender. Cheap to clone; the dedup map is
 /// shared, so all call sites suppress each other's repeats.
-#[derive(Debug, Default)]
+///
+/// `send_enabled` is true in the real app. Unit tests must use
+/// `Notifier::disabled()`: on Windows the platform send is a real WinRT
+/// toast via `CoInitializeEx` + `ToastNotificationManager` on a tokio
+/// blocking thread, and a unit-test process has no COM apartment control
+/// or toast registration — firing real toasts there (as the update-check
+/// and dedup tests used to do) produced phantom "v0.2.0 released"
+/// notifications in the Windows test run and is the most suspicious
+/// Windows-only activity in the test suite (see the 0xc0000005
+/// investigation: no definite crash bug was found in the toast/tray/COM
+/// paths after audit, but tests must not touch the shell). Dedup
+/// bookkeeping still happens when disabled; only the OS send is skipped.
+#[derive(Debug)]
 pub struct Notifier {
     last_sent: Mutex<HashMap<(NotificationKind, String), Instant>>,
+    send_enabled: bool,
+}
+
+impl Default for Notifier {
+    fn default() -> Self {
+        Self {
+            last_sent: Mutex::new(HashMap::new()),
+            send_enabled: true,
+        }
+    }
 }
 
 impl Notifier {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A notifier that records dedup timestamps but never touches the OS
+    /// notification path. For unit tests only.
+    #[cfg(test)]
+    pub fn disabled() -> Self {
+        Self {
+            send_enabled: false,
+            ..Self::default()
+        }
     }
 
     /// Sends the notification unless settings or the dedup interval say
@@ -213,6 +245,10 @@ impl Notifier {
                 return;
             }
             last.insert((kind, target_key.to_string()), now);
+        }
+        if !self.send_enabled {
+            // Test notifier: dedup is recorded above, but no OS toast.
+            return;
         }
         let content = build_toast_text(kind, settings.show_title, title, body);
         let launch = kind.launch_arg();
@@ -619,9 +655,11 @@ mod tests {
 
     #[tokio::test]
     async fn notifier_dedups_repeated_calls() {
-        let notifier = Notifier::new();
+        // Disabled notifier: dedup is recorded, but no real OS toast is
+        // fired (on Windows that would be a live WinRT call from a test).
+        let notifier = Notifier::disabled();
         let s = settings();
-        // First call records the timestamp (Linux: logs only).
+        // First call records the timestamp.
         notifier
             .notify(
                 &s,
