@@ -145,8 +145,11 @@ fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Raw HKCU Run value access. `pub(crate)` so the autostart endpoint
+/// test can snapshot and restore the original value (the test binary
+/// must never be left registered after the test).
 #[cfg(windows)]
-fn read_run_value() -> Option<String> {
+pub(crate) fn read_run_value() -> Option<String> {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
@@ -212,7 +215,7 @@ fn read_run_value() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn write_run_value(value: &str) -> Result<(), String> {
+pub(crate) fn write_run_value(value: &str) -> Result<(), String> {
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ,
@@ -267,7 +270,7 @@ fn write_run_value(value: &str) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn delete_run_value() -> Result<(), String> {
+pub(crate) fn delete_run_value() -> Result<(), String> {
     use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
     use windows::Win32::System::Registry::{
         RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_SET_VALUE,

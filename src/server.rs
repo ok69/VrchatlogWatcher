@@ -1822,11 +1822,46 @@ mod tests {
         server_task.abort();
     }
 
+    /// Restores the original HKCU Run value for VrchatlogWatcher when
+    /// dropped, so the autostart endpoint test never leaves the test
+    /// binary registered (or clobbers a previously registered real exe
+    /// path). Windows only; a no-op elsewhere.
+    #[cfg(windows)]
+    struct AutostartRestoreGuard(Option<String>);
+
+    #[cfg(windows)]
+    impl AutostartRestoreGuard {
+        fn capture() -> Self {
+            Self(crate::autostart::read_run_value())
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for AutostartRestoreGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => {
+                    let _ = crate::autostart::write_run_value(value);
+                }
+                None => {
+                    let _ = crate::autostart::delete_run_value();
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn autostart_endpoints() {
         let state = AppState::with_detailed_mode(16, false);
         let (addr, server_task) = start_test_server(state.clone()).await;
         let client = reqwest::Client::new();
+
+        // Snapshot the original HKCU Run value before the test touches
+        // it, and restore it on drop — even if an assertion below
+        // panics. Without this the test binary stays registered in
+        // HKCU Run after the run (seen in the Windows test report).
+        #[cfg(windows)]
+        let _autostart_restore = AutostartRestoreGuard::capture();
 
         let status: serde_json::Value = client
             .get(format!("http://{addr}/api/autostart"))
