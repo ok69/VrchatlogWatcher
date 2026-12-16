@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="csrf-token" content="__CSRF_TOKEN__" />
   <title>VRChat 動画自動オープン</title>
   <style>
     :root {
@@ -356,6 +357,247 @@
       font-size: 0.76rem;
       color: var(--muted);
     }
+    .tabs-card {
+      padding: 10px 12px;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 14px;
+      font-size: 0.9rem;
+      font-weight: 600;
+      background: var(--card-inner);
+      color: var(--muted);
+    }
+    .tab-btn:hover {
+      border-color: var(--accent);
+      color: var(--text);
+    }
+    .tab-btn.active {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.14);
+      color: #bae6fd;
+    }
+    .tab-panel {
+      display: none;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .tab-panel.active {
+      display: flex;
+    }
+    .count-badge {
+      display: inline-block;
+      min-width: 18px;
+      text-align: center;
+      font-size: 0.75rem;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .form-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .form-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .form-field label {
+      font-size: 0.88rem;
+      font-weight: 600;
+    }
+    .form-field .hint {
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    .form-field input[type="text"],
+    .form-field input[type="number"],
+    .form-field select,
+    .form-field textarea {
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card-inner);
+      color: var(--text);
+      font-size: 0.9rem;
+      font-family: inherit;
+    }
+    .form-field textarea {
+      min-height: 90px;
+      resize: vertical;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.85rem;
+    }
+    .form-field input.invalid,
+    .form-field textarea.invalid,
+    .form-field select.invalid {
+      border-color: var(--err);
+    }
+    .field-error {
+      display: none;
+      font-size: 0.8rem;
+      color: #fca5a5;
+    }
+    .field-error.visible { display: block; }
+    .form-section {
+      font-size: 0.95rem;
+      font-weight: 700;
+      margin-top: 6px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+    .form-section:first-child {
+      margin-top: 0;
+      padding-top: 0;
+      border-top: none;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.9rem;
+    }
+    .check-row input {
+      width: 16px;
+      height: 16px;
+      accent-color: var(--accent);
+    }
+    .rejected-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--card-inner);
+    }
+    .rejected-row.ignored { opacity: 0.75; }
+    .rejected-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .modal-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.55);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-overlay.visible { display: flex; }
+    .modal-box {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      max-width: 560px;
+      width: calc(100% - 40px);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .notice {
+      display: none;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--accent);
+      background: rgba(56, 189, 248, 0.1);
+      color: #bae6fd;
+      font-size: 0.9rem;
+    }
+    .notice.visible { display: block; }
+    .notice.warn {
+      border-color: var(--warn);
+      background: rgba(245, 158, 11, 0.12);
+      color: #fde68a;
+    }
+    .info-list {
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .info-list > div {
+      display: flex;
+      gap: 12px;
+      font-size: 0.9rem;
+      flex-wrap: wrap;
+    }
+    .info-list dt {
+      flex: 0 0 130px;
+      color: var(--muted);
+    }
+    .info-list dd {
+      margin: 0;
+      word-break: break-all;
+    }
+    .placeholder-box {
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px dashed var(--border);
+      background: var(--card-inner);
+    }
+    .icon-btn {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px 9px;
+      font-size: 0.85rem;
+      background: var(--card-inner);
+      color: var(--text);
+    }
+    .icon-btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      color: #bae6fd;
+    }
+    .icon-btn.fav {
+      color: #fbbf24;
+      border-color: rgba(251, 191, 36, 0.5);
+    }
+    .icon-btn.danger:hover:not(:disabled) {
+      border-color: var(--err);
+      color: #fca5a5;
+    }
+    .icon-btn.active {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.14);
+      color: #bae6fd;
+    }
+    .card-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 6px;
+      flex-wrap: wrap;
+    }
+    .filter-select {
+      width: auto;
+      margin-bottom: 0;
+      padding: 7px 10px;
+    }
+    .stats-block {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 0.88rem;
+    }
+    .stats-block .sub {
+      color: var(--muted);
+      font-size: 0.82rem;
+      padding-left: 12px;
+    }
     @media (max-width: 600px) {
       .history-card { flex-direction: column; }
       .thumb-wrap { width: 100%; flex: none; height: 160px; }
@@ -369,6 +611,7 @@
         <h1>VRChat 動画自動オープン</h1>
         <div class="header-controls">
           <button id="detailed-mode-btn" type="button" class="mode-toggle active">詳細ログモード: ON</button>
+          <span id="monitoring-pill" class="pill ok">監視中</span>
           <div class="badge">
             <span id="status-dot" class="dot"></span>
             <span id="status-text">準備中...</span>
@@ -380,6 +623,17 @@
       </p>
     </div>
 
+    <div class="card tabs-card">
+      <div class="tabs" role="tablist" aria-label="管理メニュー">
+        <button id="tab-btn-playback" type="button" class="tab-btn active" role="tab" data-tab="playback">再生</button>
+        <button id="tab-btn-history" type="button" class="tab-btn" role="tab" data-tab="history">履歴</button>
+        <button id="tab-btn-rejected" type="button" class="tab-btn" role="tab" data-tab="rejected">拒否ドメイン <span id="rejected-count-badge" class="count-badge">0</span></button>
+        <button id="tab-btn-settings" type="button" class="tab-btn" role="tab" data-tab="settings">設定</button>
+        <button id="tab-btn-info" type="button" class="tab-btn" role="tab" data-tab="info">情報</button>
+      </div>
+    </div>
+
+    <section id="tab-playback" class="tab-panel active" role="tabpanel">
     <div class="card">
       <div class="label">いま届いている動画</div>
       <div id="current-url" class="url-box">待機中</div>
@@ -394,7 +648,9 @@
         自動起動がブロックされました。アドレスバーからポップアップを「常に許可」に設定し、「動画ページを開く」を押してください。
       </div>
     </div>
+    </section>
 
+    <section id="tab-history" class="tab-panel" role="tabpanel">
     <div class="card">
       <div class="section-header">
         <div class="label" style="margin-bottom:0;">再生動画履歴</div>
@@ -404,10 +660,256 @@
         </div>
       </div>
       <input id="history-search" type="search" class="search-input" placeholder="タイトル・URL・サイト名で検索..." />
+      <div class="history-actions" style="margin-bottom:12px;">
+        <button id="favorite-filter-btn" type="button" class="secondary-btn" aria-pressed="false">☆ お気に入りのみ</button>
+        <select id="world-filter" class="search-input filter-select" aria-label="ワールドで絞り込み">
+          <option value="">すべてのワールド</option>
+        </select>
+        <span id="history-count" class="meta"></span>
+      </div>
+      <div id="favorite-error" role="alert"></div>
       <ul id="history-list" class="history-list">
         <li class="history-empty">履歴はありません</li>
       </ul>
     </div>
+
+    <div class="card">
+      <div class="label">集計</div>
+      <div id="history-stats" class="stats-block">
+        <div class="simple-row">集計を読み込んでいます...</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="label">エクスポート・削除</div>
+      <div class="simple-row" id="export-preview">出力対象: 0件</div>
+      <div class="history-actions">
+        <button id="export-json-btn" type="button" class="secondary-btn">JSONで保存</button>
+        <button id="export-csv-btn" type="button" class="secondary-btn">CSVで保存</button>
+        <button id="bulk-delete-btn" type="button" class="secondary-btn">お気に入り以外をすべて削除</button>
+      </div>
+      <div class="check-row">
+        <input id="export-mask" type="checkbox" />
+        <label for="export-mask">URL・ワールド名・タイトルを伏せる（同じ値は同じ置換名）</label>
+      </div>
+      <div id="export-feedback" class="meta"></div>
+      <p class="meta">エクスポートは画面の絞り込み条件に従います。ローカルパスやログ行番号は含まれません。</p>
+    </div>
+    </section>
+
+    <section id="tab-rejected" class="tab-panel" role="tabpanel">
+    <div class="card">
+      <div class="section-header">
+        <div class="label" style="margin-bottom:0;">拒否されたドメイン</div>
+        <span id="rejected-count" class="meta">未対応 0件</span>
+      </div>
+      <div id="rejected-empty" class="history-empty">拒否されたドメインはありません</div>
+      <ul id="rejected-list" class="history-list"></ul>
+      <div id="rejected-ignored-wrap" style="display:none; margin-top:16px;">
+        <div class="label">無視済み</div>
+        <ul id="rejected-ignored-list" class="history-list"></ul>
+        <p class="meta">無視したイベントもここから許可できます。</p>
+      </div>
+      <p class="meta">許可外ドメインの URL を検出するとここに表示されます。ドメインを許可すると設定に追加され、直近の URL をすぐに再処理することもできます。</p>
+    </div>
+    </section>
+
+    <div id="allow-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="allow-modal-title">
+      <div class="modal-box">
+        <div class="label" id="allow-modal-title">ドメインを許可しますか？</div>
+        <div>追加するドメイン：<strong id="allow-modal-domain"></strong></div>
+        <div class="sub-url" id="allow-modal-url"></div>
+        <div class="check-row" id="allow-modal-reprocess-row">
+          <input id="allow-modal-reprocess" type="checkbox" checked />
+          <label for="allow-modal-reprocess">直近の URL を今すぐ再処理する</label>
+        </div>
+        <div class="actions">
+          <button id="allow-modal-confirm" type="button" class="primary-btn">許可する</button>
+          <button id="allow-modal-cancel" type="button" class="secondary-btn">キャンセル</button>
+        </div>
+        <div id="allow-modal-feedback" class="meta"></div>
+      </div>
+    </div>
+
+    <section id="tab-settings" class="tab-panel" role="tabpanel">
+    <div class="card">
+      <div class="section-header">
+        <div class="label" style="margin-bottom:0;">設定</div>
+        <span id="settings-generation" class="meta"></span>
+      </div>
+      <div id="settings-external-notice" class="notice">設定が外部から変更されました。保存していない変更がある場合は内容を確認してください。</div>
+      <div id="settings-config-error" class="notice warn"></div>
+      <div id="restart-notice" class="notice warn">ポートを変更しました。新しいポートで有効にするにはアプリの再起動が必要です（旧ポートで稼働を続けています）。</div>
+      <div class="form-grid" id="settings-form">
+        <div class="form-section">許可ドメイン</div>
+        <div class="form-field">
+          <label for="set-allowed-domains">許可ドメイン（1行に1つ）</label>
+          <textarea id="set-allowed-domains" spellcheck="false"></textarea>
+          <div class="hint">サブドメインも許可されます（例: youtube.com は www.youtube.com も許可）。</div>
+          <div class="field-error" id="err-allowed-domains"></div>
+        </div>
+
+        <div class="form-section">タブ制御・ブラウザ</div>
+        <div class="form-field">
+          <label for="set-tab-control-mode">タブ制御方式</label>
+          <select id="set-tab-control-mode">
+            <option value="local_relay">local_relay（この中継ページ経由）</option>
+            <option value="cdp">cdp（Chrome DevTools Protocol）</option>
+            <option value="new_tab">new_tab（新しいタブで開く）</option>
+          </select>
+          <div class="field-error" id="err-tab-control-mode"></div>
+        </div>
+        <div class="form-field">
+          <label for="set-browser-command">ブラウザ起動コマンド（空欄は既定ブラウザ）</label>
+          <input id="set-browser-command" type="text" spellcheck="false" />
+          <div class="field-error" id="err-browser-command"></div>
+        </div>
+        <div class="form-field">
+          <label for="set-cdp-endpoint">CDP エンドポイント</label>
+          <input id="set-cdp-endpoint" type="text" spellcheck="false" placeholder="http://127.0.0.1:9222" />
+          <div class="field-error" id="err-cdp-endpoint"></div>
+        </div>
+        <div class="form-field">
+          <label for="set-port">ローカルサーバーのポート（変更には再起動が必要）</label>
+          <input id="set-port" type="number" min="1" max="65535" />
+          <div class="field-error" id="err-port"></div>
+        </div>
+
+        <div class="form-section">監視</div>
+        <div class="form-field">
+          <label for="set-cooldown">クールダウン（秒）</label>
+          <input id="set-cooldown" type="number" min="0" max="3600" />
+          <div class="hint">同じ URL の連続検出を抑える間隔。</div>
+          <div class="field-error" id="err-cooldown"></div>
+        </div>
+        <div class="form-field">
+          <label for="set-log-dir">VRChat ログフォルダー（空欄は自動検出）</label>
+          <input id="set-log-dir" type="text" spellcheck="false" />
+          <div class="field-error" id="err-log-dir"></div>
+        </div>
+        <div class="form-field">
+          <label for="set-poll">ログのポーリング間隔（ミリ秒）</label>
+          <input id="set-poll" type="number" min="10" max="60000" />
+          <div class="field-error" id="err-poll"></div>
+        </div>
+        <div class="form-field">
+          <label for="set-file-check">新しいログファイルの確認間隔（秒）</label>
+          <input id="set-file-check" type="number" min="1" max="3600" />
+          <div class="field-error" id="err-file-check"></div>
+        </div>
+        <div class="check-row">
+          <input id="set-auto-mute" type="checkbox" />
+          <label for="set-auto-mute">VRChat 再生中はブラウザを自動ミュートする</label>
+        </div>
+        <div class="check-row">
+          <input id="set-detailed-log" type="checkbox" />
+          <label for="set-detailed-log">詳細ログモード（履歴にタイトル・サムネイルを表示）</label>
+        </div>
+        <div class="check-row">
+          <input id="set-catch-up" type="checkbox" />
+          <label for="set-catch-up">起動時に停止中のログを追いかける（履歴のみ・ブラウザは開かない）</label>
+        </div>
+
+        <div class="form-section">通知</div>
+        <div class="check-row">
+          <input id="set-notif-enabled" type="checkbox" />
+          <label for="set-notif-enabled">通知を有効にする</label>
+        </div>
+        <div class="check-row">
+          <input id="set-notif-video-changed" type="checkbox" />
+          <label for="set-notif-video-changed">動画切り替えを通知</label>
+        </div>
+        <div class="check-row">
+          <input id="set-notif-playback-failed" type="checkbox" />
+          <label for="set-notif-playback-failed">再生失敗を通知</label>
+        </div>
+        <div class="check-row">
+          <input id="set-notif-rejected-domain" type="checkbox" />
+          <label for="set-notif-rejected-domain">拒否ドメインを通知</label>
+        </div>
+        <div class="check-row">
+          <input id="set-notif-update-available" type="checkbox" />
+          <label for="set-notif-update-available">更新ありを通知</label>
+        </div>
+        <div class="check-row">
+          <input id="set-notif-monitoring-error" type="checkbox" />
+          <label for="set-notif-monitoring-error">監視エラーを通知</label>
+        </div>
+        <div class="check-row">
+          <input id="set-notif-show-title" type="checkbox" />
+          <label for="set-notif-show-title">通知にタイトルを表示する</label>
+        </div>
+        <div class="form-field">
+          <label for="set-notif-min-interval">通知の最小間隔（秒）</label>
+          <input id="set-notif-min-interval" type="number" min="0" max="3600" />
+          <div class="field-error" id="err-notif-min-interval"></div>
+        </div>
+
+        <div class="form-section">更新確認</div>
+        <div class="check-row">
+          <input id="set-updates-check-on-startup" type="checkbox" />
+          <label for="set-updates-check-on-startup">起動時に更新を確認する</label>
+        </div>
+        <div class="form-field">
+          <label for="set-updates-interval">更新確認の間隔（時間）</label>
+          <input id="set-updates-interval" type="number" min="1" max="720" />
+          <div class="field-error" id="err-updates-interval"></div>
+        </div>
+        <div class="check-row">
+          <input id="set-updates-include-prerelease" type="checkbox" />
+          <label for="set-updates-include-prerelease">プレリリースも対象にする</label>
+        </div>
+
+        <div class="form-section">その他</div>
+        <div class="check-row">
+          <input id="set-ui-open-on-first-launch" type="checkbox" />
+          <label for="set-ui-open-on-first-launch">初回起動時に設定画面を開く</label>
+        </div>
+
+        <div class="form-section">自動起動（Windows）</div>
+        <div class="check-row">
+          <input id="set-autostart" type="checkbox" />
+          <label for="set-autostart">Windows ログイン時に自動起動する</label>
+        </div>
+        <div id="autostart-status" class="meta"></div>
+        <div id="autostart-mismatch" class="notice warn">登録されている自動起動のパスが現在の exe と異なります（exe を移動した可能性があります）。保存すると現在のパスで再登録します。</div>
+
+        <div class="actions">
+          <button id="settings-save-btn" type="button" class="primary-btn">保存</button>
+          <button id="settings-reload-btn" type="button" class="secondary-btn">再読込</button>
+          <span id="settings-feedback" class="meta"></span>
+        </div>
+      </div>
+    </div>
+    </section>
+
+    <section id="tab-info" class="tab-panel" role="tabpanel">
+    <div class="card">
+      <div class="label">情報</div>
+      <dl class="info-list">
+        <div><dt>バージョン</dt><dd id="info-version">-</dd></div>
+        <div><dt>設定ファイル</dt><dd id="info-config-path">-</dd></div>
+        <div><dt>履歴ファイル</dt><dd id="info-history-path">-</dd></div>
+        <div><dt>自動起動</dt><dd id="info-autostart">-</dd></div>
+        <div><dt>監視</dt><dd id="info-monitoring">-</dd></div>
+      </dl>
+      <div class="label" style="margin-top:16px;">更新確認</div>
+      <dl class="info-list">
+        <div><dt>最新バージョン</dt><dd id="info-latest-version">-</dd></div>
+        <div><dt>最終確認日時</dt><dd id="info-last-checked">-</dd></div>
+        <div><dt>更新状態</dt><dd id="info-update-status">-</dd></div>
+      </dl>
+      <div class="actions">
+        <button id="update-check-btn" type="button" class="secondary-btn">今すぐ確認</button>
+        <button id="update-skip-btn" type="button" class="secondary-btn" style="display:none;">このバージョンをスキップ</button>
+        <a id="update-release-link" href="#" target="_blank" rel="noopener" style="display:none;">リリースページを開く</a>
+        <span id="update-feedback" class="meta"></span>
+      </div>
+      <p class="meta">起動後30秒と24時間ごとに GitHub Releases を確認します（設定タブで変更可）。自動ダウンロードや自動置換は行いません。</p>
+      <div class="label" style="margin-top:16px;">ログ</div>
+      <p class="meta">ログは --console 付きで起動したときのコンソールに出力されます。通常起動（トレイ常駐）ではコンソールは表示されません。</p>
+    </div>
+    </section>
   </div>
 
   <script>
@@ -431,7 +933,730 @@
       let detailedLogMode = true;
       let historyEntries = [];
       let searchQuery = "";
+      let favoriteOnly = false;
+      let worldFilter = "";
       const expandedGroups = new Set();
+
+      // ---- Tabs (DESIGN.md §3.3) ----
+      const tabNames = ["playback", "history", "rejected", "settings", "info"];
+      let currentTab = "playback";
+      let settingsDirty = false;
+      let loadedConfig = null;
+      let loadedGeneration = null;
+      let loadedAutostart = null;
+      let monitoringActive = true;
+
+      const monitoringPill = document.getElementById("monitoring-pill");
+
+      function updateMonitoringPill() {
+        monitoringPill.textContent = monitoringActive ? "監視中" : "一時停止中";
+        monitoringPill.className = "pill " + (monitoringActive ? "ok" : "warn");
+      }
+
+      function activateTab(name, opts) {
+        if (!tabNames.includes(name)) name = "playback";
+        if (name === currentTab && !(opts && opts.force)) return true;
+        if (currentTab === "settings" && settingsDirty && name !== "settings") {
+          if (!window.confirm("未保存の変更があります。タブを移動すると変更は破棄されます。よろしいですか？")) {
+            return false;
+          }
+          settingsDirty = false;
+        }
+        currentTab = name;
+        for (const tab of tabNames) {
+          document.getElementById("tab-" + tab).classList.toggle("active", tab === name);
+          document.getElementById("tab-btn-" + tab).classList.toggle("active", tab === name);
+        }
+        try {
+          const url = new URL(location.href);
+          url.searchParams.set("tab", name);
+          history.replaceState(null, "", url.toString());
+        } catch (_) {}
+        if (name === "settings") loadSettings();
+        if (name === "info") loadInfo();
+        if (name === "rejected") loadRejected();
+        return true;
+      }
+
+      for (const tab of tabNames) {
+        document.getElementById("tab-btn-" + tab).addEventListener("click", function () {
+          activateTab(tab);
+        });
+      }
+
+      function initialTab() {
+        const params = new URLSearchParams(location.search);
+        const fromQuery = params.get("tab");
+        if (fromQuery && tabNames.includes(fromQuery)) return fromQuery;
+        const hash = (location.hash || "").replace(/^#/, "");
+        if (tabNames.includes(hash)) return hash;
+        return "playback";
+      }
+
+      // ---- Settings tab ----
+      const settingsForm = document.getElementById("settings-form");
+      const settingsFeedbackEl = document.getElementById("settings-feedback");
+      const settingsGenerationEl = document.getElementById("settings-generation");
+      const externalNoticeEl = document.getElementById("settings-external-notice");
+      const restartNoticeEl = document.getElementById("restart-notice");
+      const settingsConfigErrorEl = document.getElementById("settings-config-error");
+      const autostartStatusEl = document.getElementById("autostart-status");
+      const autostartMismatchEl = document.getElementById("autostart-mismatch");
+
+      function fieldValue(id) {
+        const el = document.getElementById(id);
+        return el ? el.value : "";
+      }
+      function fieldChecked(id) {
+        const el = document.getElementById(id);
+        return el ? el.checked : false;
+      }
+      function setFieldValue(id, value) {
+        const el = document.getElementById(id);
+        if (el) el.value = value == null ? "" : String(value);
+      }
+      function setFieldChecked(id, value) {
+        const el = document.getElementById(id);
+        if (el) el.checked = Boolean(value);
+      }
+      function setFieldError(key, message) {
+        const errEl = document.getElementById("err-" + key);
+        const inputMap = {
+          "allowed-domains": "set-allowed-domains",
+          "tab-control-mode": "set-tab-control-mode",
+          "browser-command": "set-browser-command",
+          "cdp-endpoint": "set-cdp-endpoint",
+          "port": "set-port",
+          "cooldown": "set-cooldown",
+          "log-dir": "set-log-dir",
+          "poll": "set-poll",
+          "file-check": "set-file-check",
+          "notif-min-interval": "set-notif-min-interval",
+          "updates-interval": "set-updates-interval"
+        };
+        const input = document.getElementById(inputMap[key]);
+        if (errEl) {
+          errEl.textContent = message || "";
+          errEl.classList.toggle("visible", Boolean(message));
+        }
+        if (input) input.classList.toggle("invalid", Boolean(message));
+      }
+      function clearFieldErrors() {
+        document.querySelectorAll(".field-error").forEach(function (el) {
+          el.textContent = "";
+          el.classList.remove("visible");
+        });
+        document.querySelectorAll(".invalid").forEach(function (el) {
+          el.classList.remove("invalid");
+        });
+      }
+
+      function isValidDomain(domain) {
+        if (!domain || domain.length > 253) return false;
+        if (domain.includes("://") || domain.includes("/") || domain.includes(":") || /\s/.test(domain)) return false;
+        if (domain.startsWith(".") || domain.endsWith(".")) return false;
+        return domain.split(".").every(function (label) {
+          return label.length > 0 && label.length <= 63
+            && !label.startsWith("-") && !label.endsWith("-")
+            && /^[A-Za-z0-9-]+$/.test(label);
+        });
+      }
+
+      function validateSettingsForm() {
+        clearFieldErrors();
+        let ok = true;
+        const fail = function (key, message) {
+          setFieldError(key, message);
+          ok = false;
+        };
+        const intInRange = function (key, value, min, max, label) {
+          const n = Number(value);
+          if (!Number.isInteger(n) || n < min || n > max) {
+            fail(key, `${label}は ${min}〜${max} の整数で入力してください`);
+            return null;
+          }
+          return n;
+        };
+        const domains = fieldValue("set-allowed-domains").split("\n").map(function (s) { return s.trim(); }).filter(Boolean);
+        for (const d of domains) {
+          if (!isValidDomain(d)) {
+            fail("allowed-domains", `「${d}」はドメインとして無効です（スキームなしのホスト名で入力してください）`);
+            break;
+          }
+        }
+        const mode = fieldValue("set-tab-control-mode");
+        if (!["local_relay", "cdp", "new_tab"].includes(mode)) {
+          fail("tab-control-mode", "タブ制御方式が無効です");
+        }
+        const cdp = fieldValue("set-cdp-endpoint").trim();
+        if (cdp) {
+          try {
+            const u = new URL(cdp);
+            if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("scheme");
+          } catch (_) {
+            fail("cdp-endpoint", "http(s):// から始まる URL で入力してください");
+          }
+        }
+        intInRange("port", fieldValue("set-port"), 1, 65535, "ポート");
+        intInRange("cooldown", fieldValue("set-cooldown"), 0, 3600, "クールダウン");
+        intInRange("poll", fieldValue("set-poll"), 10, 60000, "ポーリング間隔");
+        intInRange("file-check", fieldValue("set-file-check"), 1, 3600, "確認間隔");
+        intInRange("notif-min-interval", fieldValue("set-notif-min-interval"), 0, 3600, "通知の最小間隔");
+        intInRange("updates-interval", fieldValue("set-updates-interval"), 1, 720, "更新確認の間隔");
+        return ok;
+      }
+
+      function fillSettingsForm(cfg) {
+        setFieldValue("set-allowed-domains", (cfg.allowed_domains || []).join("\n"));
+        setFieldValue("set-tab-control-mode", cfg.tab_control_mode || "local_relay");
+        setFieldValue("set-browser-command", cfg.browser_command || "");
+        setFieldValue("set-cdp-endpoint", cfg.cdp_endpoint || "");
+        setFieldValue("set-port", cfg.local_server_port);
+        setFieldValue("set-cooldown", cfg.cooldown_sec);
+        setFieldValue("set-log-dir", cfg.log_dir || "");
+        setFieldValue("set-poll", cfg.poll_interval_ms);
+        setFieldValue("set-file-check", cfg.file_check_interval_sec);
+        setFieldChecked("set-auto-mute", cfg.auto_mute_browser);
+        setFieldChecked("set-detailed-log", cfg.detailed_log_mode);
+        setFieldChecked("set-catch-up", cfg.catch_up_on_startup);
+        const n = cfg.notifications || {};
+        setFieldChecked("set-notif-enabled", n.enabled);
+        setFieldChecked("set-notif-video-changed", n.video_changed);
+        setFieldChecked("set-notif-playback-failed", n.playback_failed);
+        setFieldChecked("set-notif-rejected-domain", n.rejected_domain);
+        setFieldChecked("set-notif-update-available", n.update_available);
+        setFieldChecked("set-notif-monitoring-error", n.monitoring_error);
+        setFieldChecked("set-notif-show-title", n.show_title);
+        setFieldValue("set-notif-min-interval", n.min_interval_sec);
+        const u = cfg.updates || {};
+        setFieldChecked("set-updates-check-on-startup", u.check_on_startup);
+        setFieldValue("set-updates-interval", u.interval_hours);
+        setFieldChecked("set-updates-include-prerelease", u.include_prerelease);
+        const ui = cfg.ui || {};
+        setFieldChecked("set-ui-open-on-first-launch", ui.open_on_first_launch);
+      }
+
+      function buildSettingsPayload() {
+        const cfg = JSON.parse(JSON.stringify(loadedConfig));
+        cfg.allowed_domains = fieldValue("set-allowed-domains").split("\n").map(function (s) { return s.trim(); }).filter(Boolean);
+        cfg.tab_control_mode = fieldValue("set-tab-control-mode");
+        cfg.browser_command = fieldValue("set-browser-command");
+        cfg.cdp_endpoint = fieldValue("set-cdp-endpoint").trim();
+        cfg.local_server_port = Number(fieldValue("set-port"));
+        cfg.cooldown_sec = Number(fieldValue("set-cooldown"));
+        cfg.log_dir = fieldValue("set-log-dir");
+        cfg.poll_interval_ms = Number(fieldValue("set-poll"));
+        cfg.file_check_interval_sec = Number(fieldValue("set-file-check"));
+        cfg.auto_mute_browser = fieldChecked("set-auto-mute");
+        cfg.detailed_log_mode = fieldChecked("set-detailed-log");
+        cfg.catch_up_on_startup = fieldChecked("set-catch-up");
+        cfg.notifications = {
+          enabled: fieldChecked("set-notif-enabled"),
+          video_changed: fieldChecked("set-notif-video-changed"),
+          playback_failed: fieldChecked("set-notif-playback-failed"),
+          rejected_domain: fieldChecked("set-notif-rejected-domain"),
+          update_available: fieldChecked("set-notif-update-available"),
+          monitoring_error: fieldChecked("set-notif-monitoring-error"),
+          show_title: fieldChecked("set-notif-show-title"),
+          min_interval_sec: Number(fieldValue("set-notif-min-interval"))
+        };
+        cfg.updates = Object.assign({}, cfg.updates, {
+          check_on_startup: fieldChecked("set-updates-check-on-startup"),
+          interval_hours: Number(fieldValue("set-updates-interval")),
+          include_prerelease: fieldChecked("set-updates-include-prerelease")
+        });
+        cfg.ui = Object.assign({}, cfg.ui, {
+          open_on_first_launch: fieldChecked("set-ui-open-on-first-launch")
+        });
+        cfg.generation = loadedGeneration;
+        return cfg;
+      }
+
+      function renderAutostart(st) {
+        loadedAutostart = st;
+        setFieldChecked("set-autostart", Boolean(st.enabled));
+        if (!st.supported) {
+          autostartStatusEl.textContent = "自動起動は Windows でのみ利用できます。";
+        } else if (st.enabled) {
+          autostartStatusEl.textContent = st.registered_path
+            ? `登録済み: ${st.registered_path}`
+            : "登録済み";
+        } else {
+          autostartStatusEl.textContent = "未登録です。";
+        }
+        autostartMismatchEl.classList.toggle("visible", Boolean(st.path_mismatch));
+      }
+
+      async function loadAutostart() {
+        try {
+          const resp = await fetch("/api/autostart");
+          if (!resp.ok) return;
+          renderAutostart(await resp.json());
+        } catch (err) {
+          console.error("Failed to fetch autostart status:", err);
+        }
+      }
+
+      async function loadSettings() {
+        settingsFeedbackEl.textContent = "";
+        try {
+          const resp = await fetch("/api/config");
+          if (!resp.ok) {
+            settingsFeedbackEl.textContent = "設定の読み込みに失敗しました";
+            return;
+          }
+          const data = await resp.json();
+          loadedConfig = data.config;
+          loadedGeneration = data.generation;
+          settingsGenerationEl.textContent = `世代 ${data.generation}`;
+          fillSettingsForm(loadedConfig);
+          settingsDirty = false;
+          clearFieldErrors();
+          restartNoticeEl.classList.remove("visible");
+          // Show a startup/reload config error (DESIGN.md §7.1): the app
+          // keeps running on the last-good config, and the settings tab
+          // must say so instead of silently showing the fallback values.
+          try {
+            const stResp = await fetch("/api/status");
+            if (stResp.ok) {
+              const st = await stResp.json();
+              if (st.config_error) {
+                const fallback = st.using_defaults ? "既定の設定" : "直前の正常な設定";
+                settingsConfigErrorEl.textContent = "設定ファイルに問題があるため、" + fallback + "で動作しています。 " + st.config_error;
+                settingsConfigErrorEl.classList.add("visible");
+              } else {
+                settingsConfigErrorEl.classList.remove("visible");
+              }
+            }
+          } catch (err) {
+            console.error("Failed to fetch config error:", err);
+          }
+        } catch (err) {
+          settingsFeedbackEl.textContent = "設定の読み込みに失敗しました";
+          console.error("Failed to fetch config:", err);
+        }
+        loadAutostart();
+      }
+
+      settingsForm.addEventListener("input", function () { settingsDirty = true; });
+      settingsForm.addEventListener("change", function () { settingsDirty = true; });
+
+      document.getElementById("settings-reload-btn").addEventListener("click", function () {
+        externalNoticeEl.classList.remove("visible");
+        loadSettings();
+      });
+
+      document.getElementById("settings-save-btn").addEventListener("click", async function () {
+        if (!loadedConfig) return;
+        settingsFeedbackEl.textContent = "";
+        if (!validateSettingsForm()) {
+          settingsFeedbackEl.textContent = "入力内容を確認してください";
+          return;
+        }
+        const saveBtn = document.getElementById("settings-save-btn");
+        saveBtn.disabled = true;
+        try {
+          const payload = buildSettingsPayload();
+          const resp = await fetch("/api/config", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", ...csrfHeaders() },
+            body: JSON.stringify(payload)
+          });
+          const data = await resp.json().catch(function () { return {}; });
+          if (resp.status === 409) {
+            settingsFeedbackEl.textContent = "設定が外部で変更されました。再読込してから保存し直してください。";
+            externalNoticeEl.classList.add("visible");
+            return;
+          }
+          if (!resp.ok) {
+            const field = data.error && data.error.field;
+            const message = (data.error && data.error.message) || "保存に失敗しました";
+            settingsFeedbackEl.textContent = message;
+            if (field) {
+              const fieldMap = {
+                cooldown_sec: "cooldown",
+                local_server_port: "port",
+                tab_control_mode: "tab-control-mode",
+                allowed_domains: "allowed-domains",
+                poll_interval_ms: "poll",
+                file_check_interval_sec: "file-check",
+                "notifications.min_interval_sec": "notif-min-interval",
+                "updates.interval_hours": "updates-interval"
+              };
+              if (fieldMap[field]) setFieldError(fieldMap[field], message);
+            }
+            return;
+          }
+          loadedConfig = data.config;
+          loadedGeneration = data.generation;
+          settingsGenerationEl.textContent = `世代 ${data.generation}`;
+          settingsDirty = false;
+          externalNoticeEl.classList.remove("visible");
+          restartNoticeEl.classList.toggle("visible", Boolean(data.restart_required));
+          settingsFeedbackEl.textContent = data.restart_required
+            ? "保存しました。再起動後に新しいポートが有効になります。"
+            : "保存しました。";
+
+          // Autostart is registry state, not config: apply it separately
+          // when the checkbox changed.
+          const wantAutostart = fieldChecked("set-autostart");
+          if (loadedAutostart && wantAutostart !== Boolean(loadedAutostart.enabled)) {
+            const aResp = await fetch("/api/autostart", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...csrfHeaders() },
+              body: JSON.stringify({ enabled: wantAutostart })
+            });
+            if (aResp.ok) {
+              renderAutostart(await aResp.json());
+            } else {
+              const aData = await aResp.json().catch(function () { return {}; });
+              settingsFeedbackEl.textContent = "設定は保存しましたが、自動起動の変更に失敗しました: "
+                + ((aData.error && aData.error.message) || aResp.status);
+            }
+          } else if (loadedAutostart && loadedAutostart.path_mismatch && wantAutostart) {
+            // Re-register with the current exe path.
+            const aResp = await fetch("/api/autostart", {
+              method: "POST",
+              headers: { "Content-Type": "application/json", ...csrfHeaders() },
+              body: JSON.stringify({ enabled: true })
+            });
+            if (aResp.ok) renderAutostart(await aResp.json());
+          }
+        } catch (err) {
+          settingsFeedbackEl.textContent = "保存に失敗しました";
+          console.error("Failed to save config:", err);
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+
+      // ---- Info tab ----
+      function renderUpdate(u) {
+        if (!u) return;
+        document.getElementById("info-latest-version").textContent = u.latest_version
+          || (u.checking ? "確認中…" : "未確認");
+        document.getElementById("info-last-checked").textContent = u.last_checked_at || "-";
+        let status;
+        if (u.checking) status = "確認中…";
+        else if (u.error) status = "確認に失敗しました（次回に再試行します）";
+        else if (u.update_available) status = "新しいバージョンがあります"
+          + (u.latest_prerelease ? "（プレリリース）" : "");
+        else if (u.latest_version) status = u.skipped_version ? "最新バージョンをスキップしました" : "最新です";
+        else status = "未確認";
+        document.getElementById("info-update-status").textContent = status;
+        const skipBtn = document.getElementById("update-skip-btn");
+        skipBtn.style.display = u.update_available ? "" : "none";
+        const link = document.getElementById("update-release-link");
+        if (u.latest_url) {
+          link.href = u.latest_url;
+          link.style.display = "";
+        } else {
+          link.style.display = "none";
+        }
+      }
+
+      async function loadUpdate() {
+        try {
+          const resp = await fetch("/api/update");
+          if (!resp.ok) return;
+          renderUpdate(await resp.json());
+        } catch (err) {
+          console.error("Failed to fetch update status:", err);
+        }
+      }
+
+      document.getElementById("update-check-btn").addEventListener("click", async function () {
+        const btn = this;
+        const feedbackEl = document.getElementById("update-feedback");
+        btn.disabled = true;
+        feedbackEl.textContent = "確認中…";
+        try {
+          const resp = await fetch("/api/update", {
+            method: "POST",
+            headers: csrfHeaders()
+          });
+          if (!resp.ok) {
+            feedbackEl.textContent = "確認に失敗しました";
+            return;
+          }
+          const u = await resp.json();
+          renderUpdate(u);
+          feedbackEl.textContent = u.error
+            ? "確認に失敗しました（次回に再試行します）"
+            : u.update_available
+              ? "新しいバージョンがあります"
+              : u.latest_version ? "最新です" : "リリースがまだありません";
+        } catch (err) {
+          feedbackEl.textContent = "確認に失敗しました";
+          console.error("Failed to check for updates:", err);
+        } finally {
+          btn.disabled = false;
+        }
+      });
+
+      // Skip: PUT /api/config with updates.skipped_version set (§11.1).
+      // The checker also honours the app-state skip value on read.
+      document.getElementById("update-skip-btn").addEventListener("click", async function () {
+        const feedbackEl = document.getElementById("update-feedback");
+        try {
+          const uResp = await fetch("/api/update");
+          if (!uResp.ok) return;
+          const u = await uResp.json();
+          if (!u.latest_version) return;
+          const cResp = await fetch("/api/config");
+          if (!cResp.ok) return;
+          const cfg = await cResp.json();
+          const payload = cfg.config;
+          payload.updates = Object.assign({}, payload.updates, { skipped_version: u.latest_version });
+          payload.generation = cfg.generation;
+          const pResp = await fetch("/api/config", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", ...csrfHeaders() },
+            body: JSON.stringify(payload)
+          });
+          if (!pResp.ok) {
+            feedbackEl.textContent = "スキップの保存に失敗しました";
+            return;
+          }
+          feedbackEl.textContent = u.latest_version + " をスキップしました";
+          await loadUpdate();
+        } catch (err) {
+          feedbackEl.textContent = "スキップの保存に失敗しました";
+          console.error("Failed to skip update:", err);
+        }
+      });
+
+      async function loadInfo() {
+        try {
+          const resp = await fetch("/api/status");
+          if (!resp.ok) return;
+          const st = await resp.json();
+          document.getElementById("info-version").textContent = st.version || "-";
+          document.getElementById("info-config-path").textContent = st.config_path || "-";
+          document.getElementById("info-history-path").textContent = st.history_path || "-";
+          document.getElementById("info-monitoring").textContent = st.monitoring ? "監視中" : "一時停止中";
+          monitoringActive = Boolean(st.monitoring);
+          updateMonitoringPill();
+          const aResp = await fetch("/api/autostart");
+          if (aResp.ok) {
+            const a = await aResp.json();
+            let label;
+            if (!a.supported) label = "Windows でのみ利用できます";
+            else if (a.enabled) label = "有効" + (a.path_mismatch ? "（登録パスが現在の exe と異なります）" : "");
+            else label = "無効";
+            document.getElementById("info-autostart").textContent = label;
+          }
+          await loadUpdate();
+        } catch (err) {
+          console.error("Failed to fetch status:", err);
+        }
+      }
+
+      // ---- Rejected-domains tab (Stage 2) ----
+      let rejectedEvents = [];
+      let allowTarget = null;
+
+      function formatDetectedAgo(unixSecs) {
+        if (!unixSecs) return "";
+        const diff = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
+        if (diff < 60) return "たった今";
+        if (diff < 3600) return Math.floor(diff / 60) + "分前";
+        if (diff < 86400) return Math.floor(diff / 3600) + "時間前";
+        return Math.floor(diff / 86400) + "日前";
+      }
+
+      function renderRejected() {
+        const pending = rejectedEvents.filter(function (e) { return e.state === "pending"; });
+        const ignored = rejectedEvents.filter(function (e) { return e.state === "ignored"; });
+        document.getElementById("rejected-count").textContent = `未対応 ${pending.length}件`;
+        document.getElementById("rejected-count-badge").textContent = String(pending.length);
+        document.getElementById("rejected-empty").style.display = pending.length > 0 ? "none" : "";
+        const list = document.getElementById("rejected-list");
+        list.innerHTML = "";
+        for (const ev of pending) {
+          list.appendChild(createRejectedRow(ev, false));
+        }
+        const ignoredWrap = document.getElementById("rejected-ignored-wrap");
+        ignoredWrap.style.display = ignored.length > 0 ? "" : "none";
+        const ignoredList = document.getElementById("rejected-ignored-list");
+        ignoredList.innerHTML = "";
+        for (const ev of ignored) {
+          ignoredList.appendChild(createRejectedRow(ev, true));
+        }
+      }
+
+      function createRejectedRow(ev, isIgnored) {
+        const li = document.createElement("li");
+        li.className = "rejected-row" + (isIgnored ? " ignored" : "");
+        const title = document.createElement("div");
+        const hostEl = document.createElement("strong");
+        hostEl.textContent = ev.host || ev.suggested_domain || "";
+        title.appendChild(hostEl);
+        title.appendChild(document.createTextNode(" "));
+        const countPill = document.createElement("span");
+        countPill.className = "pill warn";
+        countPill.textContent = `${ev.count || 1}件`;
+        title.appendChild(countPill);
+        li.appendChild(title);
+
+        const urlEl = document.createElement("div");
+        urlEl.className = "sub-url";
+        urlEl.textContent = ev.url || "";
+        li.appendChild(urlEl);
+
+        const metaEl = document.createElement("div");
+        metaEl.className = "meta";
+        const parts = [];
+        if (ev.detected_at) parts.push(`初回 ${ev.detected_at}`);
+        if (ev.last_detected_at) parts.push(`最終 ${ev.last_detected_at}（${formatDetectedAgo(ev.last_seen_unix)}）`);
+        if (ev.world_name) parts.push(`ワールド: ${ev.world_name}`);
+        metaEl.textContent = parts.join(" / ");
+        li.appendChild(metaEl);
+
+        const actions = document.createElement("div");
+        actions.className = "rejected-actions";
+        const allowBtn = document.createElement("button");
+        allowBtn.type = "button";
+        allowBtn.className = "primary-btn";
+        allowBtn.textContent = "許可";
+        allowBtn.addEventListener("click", function () { openAllowModal(ev); });
+        actions.appendChild(allowBtn);
+        if (!isIgnored) {
+          const ignoreBtn = document.createElement("button");
+          ignoreBtn.type = "button";
+          ignoreBtn.className = "secondary-btn";
+          ignoreBtn.textContent = "無視";
+          ignoreBtn.addEventListener("click", function () { ignoreRejected(ev.id, false, ignoreBtn); });
+          actions.appendChild(ignoreBtn);
+          const suppressBtn = document.createElement("button");
+          suppressBtn.type = "button";
+          suppressBtn.className = "secondary-btn";
+          suppressBtn.textContent = "今後通知しない";
+          suppressBtn.addEventListener("click", function () { ignoreRejected(ev.id, true, suppressBtn); });
+          actions.appendChild(suppressBtn);
+        }
+        li.appendChild(actions);
+        return li;
+      }
+
+      async function loadRejected() {
+        try {
+          const resp = await fetch("/api/rejected-domains");
+          if (!resp.ok) return;
+          const data = await resp.json();
+          rejectedEvents = Array.isArray(data.events) ? data.events : [];
+          renderRejected();
+        } catch (err) {
+          console.error("Failed to fetch rejected domains:", err);
+        }
+      }
+
+      function canReprocess(ev) {
+        const age = Math.floor(Date.now() / 1000) - ev.last_seen_unix;
+        return ev.last_seen_unix > 0 && age >= 0 && age <= 300;
+      }
+
+      function openAllowModal(ev) {
+        allowTarget = ev;
+        document.getElementById("allow-modal-domain").textContent = ev.suggested_domain || ev.host || "";
+        document.getElementById("allow-modal-url").textContent = ev.url || "";
+        // Reprocessing is offered only when the latest URL is at most 5 minutes old (§5.2).
+        const recent = canReprocess(ev);
+        document.getElementById("allow-modal-reprocess-row").style.display = recent ? "" : "none";
+        document.getElementById("allow-modal-reprocess").checked = true;
+        document.getElementById("allow-modal-feedback").textContent = "";
+        document.getElementById("allow-modal").classList.add("visible");
+        document.getElementById("allow-modal-confirm").focus();
+      }
+
+      function closeAllowModal() {
+        document.getElementById("allow-modal").classList.remove("visible");
+        allowTarget = null;
+      }
+
+      document.getElementById("allow-modal-cancel").addEventListener("click", closeAllowModal);
+      document.getElementById("allow-modal").addEventListener("click", function (e) {
+        if (e.target === this) closeAllowModal();
+      });
+      document.getElementById("allow-modal-confirm").addEventListener("click", async function () {
+        if (!allowTarget) return;
+        const ev = allowTarget;
+        const reprocessRow = document.getElementById("allow-modal-reprocess-row");
+        const reprocess = document.getElementById("allow-modal-reprocess").checked
+          && reprocessRow.style.display !== "none" && canReprocess(ev);
+        const feedback = document.getElementById("allow-modal-feedback");
+        feedback.textContent = "許可しています...";
+        try {
+          const resp = await fetch(`/api/rejected-domains/${encodeURIComponent(ev.id)}/allow`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...csrfHeaders() },
+            body: JSON.stringify({ reprocess: reprocess })
+          });
+          if (!resp.ok) {
+            const data = await resp.json().catch(function () { return {}; });
+            feedback.textContent = (data.error && data.error.message) || "許可に失敗しました";
+            return;
+          }
+          closeAllowModal();
+          loadRejected();
+        } catch (err) {
+          feedback.textContent = "許可に失敗しました";
+          console.error("Failed to allow rejected domain:", err);
+        }
+      });
+
+      async function ignoreRejected(id, suppressFuture, btn) {
+        if (btn) btn.disabled = true;
+        try {
+          const resp = await fetch(`/api/rejected-domains/${encodeURIComponent(id)}/ignore`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...csrfHeaders() },
+            body: JSON.stringify({ suppress_future: suppressFuture })
+          });
+          if (!resp.ok) {
+            console.error("Failed to ignore rejected domain:", resp.status);
+            return;
+          }
+          loadRejected();
+        } catch (err) {
+          console.error("Failed to ignore rejected domain:", err);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      }
+
+      // ---- Config/status events from the server ----
+      function handleConfigChanged(ev) {
+        if (!ev) return;
+        if (ev.restart_required) {
+          restartNoticeEl.classList.add("visible");
+        }
+        if (currentTab === "settings") {
+          if (settingsDirty) {
+            externalNoticeEl.classList.add("visible");
+          } else {
+            loadSettings();
+          }
+        }
+      }
+
+      function handleStatusChanged(ev) {
+        if (!ev) return;
+        monitoringActive = Boolean(ev.monitoring);
+        updateMonitoringPill();
+        if (typeof ev.rejected_pending_count === "number") {
+          document.getElementById("rejected-count").textContent = `未対応 ${ev.rejected_pending_count}件`;
+          document.getElementById("rejected-count-badge").textContent = String(ev.rejected_pending_count);
+        }
+        if (currentTab === "info") loadInfo();
+      }
+
+
+      function csrfHeaders() {
+        const meta = document.querySelector('meta[name="csrf-token"]');
+        const token = meta ? meta.getAttribute("content") : "";
+        return token && token !== "__CSRF_TOKEN__" ? { "X-CSRF-Token": token } : {};
+      }
 
       function setStatus(state, label) {
         statusDot.className = "dot " + state;
@@ -485,6 +1710,8 @@
         const meta = item.metadata || {};
         const haystack = [
           item.url || "",
+          item.canonical_url || "",
+          item.service || "",
           item.detected_at || "",
           item.world_name || "",
           meta.title || "",
@@ -497,8 +1724,11 @@
       function groupConsecutiveEntries(items) {
         const groups = [];
         for (const item of items) {
+          // Group by content, not URL spelling: youtu.be and watch forms
+          // of the same video are one group (§8).
+          const key = item.content_key || item.url;
           const last = groups[groups.length - 1];
-          if (last && last[0].url === item.url) {
+          if (last && (last[0].content_key || last[0].url) === key) {
             last.push(item);
           } else {
             groups.push([item]);
@@ -566,8 +1796,18 @@
         historyList.innerHTML = "";
         const q = searchQuery.trim().toLowerCase();
         const filtered = historyEntries.filter(function (item) {
+          if (favoriteOnly && !item.favorite) return false;
+          if (worldFilter && (item.world_name || "（不明）") !== worldFilter) return false;
           return matchesSearch(item, q);
         });
+        renderWorldFilter();
+        renderStats();
+        updateExportPreview(filtered);
+
+        document.getElementById("history-count").textContent =
+          historyEntries.length === 0
+            ? ""
+            : `表示 ${filtered.length}件 / 全 ${historyEntries.length}件`;
 
         if (filtered.length === 0) {
           const li = document.createElement("li");
@@ -612,6 +1852,8 @@
             mainRow.appendChild(timeSpan);
             mainRow.appendChild(linkBtn);
             mainRow.appendChild(pill);
+            mainRow.appendChild(createStarButton(item));
+            mainRow.appendChild(createDeleteButton(item));
             if (hasDuplicates) {
               mainRow.appendChild(createGroupToggleButton(group));
             }
@@ -699,6 +1941,7 @@
           body.appendChild(pillRow);
           body.appendChild(urlEl);
           body.appendChild(detailEl);
+          body.appendChild(createHistoryCardActions(item));
 
           if (hasDuplicates && isExpanded) {
             body.appendChild(createGroupChildrenList(group));
@@ -710,6 +1953,279 @@
         }
       }
 
+      function createStarButton(item) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "icon-btn" + (item.favorite ? " fav" : "");
+        btn.textContent = item.favorite ? "★ お気に入り" : "☆ お気に入り";
+        btn.setAttribute("aria-pressed", item.favorite ? "true" : "false");
+        btn.setAttribute("aria-label", item.favorite ? "お気に入りを外す" : "お気に入りにする");
+        btn.addEventListener("click", function () { toggleFavorite(item, btn); });
+        return btn;
+      }
+
+      function createDeleteButton(item) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "icon-btn danger";
+        btn.textContent = "削除";
+        btn.setAttribute("aria-label", "この履歴を削除");
+        btn.addEventListener("click", function () { deleteHistoryEntry(item, btn); });
+        return btn;
+      }
+
+      function createHistoryCardActions(item) {
+        const wrap = document.createElement("div");
+        wrap.className = "card-actions";
+        wrap.appendChild(createStarButton(item));
+        wrap.appendChild(createDeleteButton(item));
+        return wrap;
+      }
+
+      async function toggleFavorite(item, btn) {
+        document.getElementById("favorite-error").textContent = "";
+        if (btn) btn.disabled = true;
+        try {
+          const resp = await fetch(`/api/history/${encodeURIComponent(item.id)}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json", ...csrfHeaders() },
+            body: JSON.stringify({ favorite: !item.favorite })
+          });
+          if (!resp.ok) {
+            throw new Error("Favorite save failed: " + resp.status);
+            return;
+          }
+          const updated = await resp.json();
+          upsertHistoryEntry(updated);
+        } catch (err) {
+          document.getElementById("favorite-error").textContent = "お気に入りを保存できませんでした。";
+          console.error("Failed to toggle favorite:", err);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      }
+
+      async function deleteHistoryEntry(item, btn) {
+        const label = (item.metadata && item.metadata.title) || item.url;
+        if (!window.confirm(`この履歴を削除しますか？\n${label}`)) return;
+        if (btn) btn.disabled = true;
+        try {
+          const resp = await fetch(`/api/history/${encodeURIComponent(item.id)}`, {
+            method: "DELETE",
+            headers: csrfHeaders()
+          });
+          if (!resp.ok) {
+            console.error("Failed to delete history entry:", resp.status);
+            return;
+          }
+          historyEntries = historyEntries.filter(function (e) { return e.id !== item.id; });
+          renderHistory();
+        } catch (err) {
+          console.error("Failed to delete history entry:", err);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      }
+
+      // ---- History stats / export (Stage 3, DESIGN.md §9.2 / §10) ----
+      function parseHistoryDate(detectedAt) {
+        if (!detectedAt || detectedAt.length < 10) return null;
+        const parts = detectedAt.split(" ");
+        const d = parts[0].split("/");
+        if (d.length !== 3) return null;
+        const y = Number(d[0]);
+        const m = Number(d[1]);
+        const day = Number(d[2]);
+        if (!y || !m || !day) return null;
+        return new Date(y, m - 1, day);
+      }
+
+      function renderWorldFilter() {
+        const select = document.getElementById("world-filter");
+        const worlds = Array.from(new Set(historyEntries.map(function (e) {
+          return e.world_name || "（不明）";
+        }))).sort();
+        const current = worldFilter;
+        select.innerHTML = "";
+        const all = document.createElement("option");
+        all.value = "";
+        all.textContent = "すべてのワールド";
+        select.appendChild(all);
+        for (const w of worlds) {
+          const opt = document.createElement("option");
+          opt.value = w;
+          opt.textContent = w;
+          select.appendChild(opt);
+        }
+        select.value = worlds.includes(current) ? current : "";
+        worldFilter = select.value;
+      }
+
+      function renderStats() {
+        const box = document.getElementById("history-stats");
+        box.innerHTML = "";
+        if (historyEntries.length === 0) {
+          const row = document.createElement("div");
+          row.className = "simple-row";
+          row.textContent = "履歴がありません";
+          box.appendChild(row);
+          return;
+        }
+
+        const now = new Date();
+        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        let today = 0;
+        let week = 0;
+        let month = 0;
+        const statusCounts = { playing: 0, failed: 0, unknown: 0, loading: 0 };
+        const byWorld = new Map();
+        const byVideo = new Map();
+        let favorites = 0;
+        for (const e of historyEntries) {
+          if (e.favorite) favorites++;
+          statusCounts[e.playback_status] = (statusCounts[e.playback_status] || 0) + 1;
+          const d = parseHistoryDate(e.detected_at);
+          if (d) {
+            const diffDays = Math.round((todayStart - d) / 86400000);
+            if (diffDays === 0) today++;
+            if (diffDays >= 0 && diffDays <= 6) week++;
+            if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth()) month++;
+          }
+          const world = e.world_name || "（不明）";
+          if (!byWorld.has(world)) byWorld.set(world, []);
+          byWorld.get(world).push(e);
+          const key = e.content_key || e.url;
+          if (!byVideo.has(key)) byVideo.set(key, []);
+          byVideo.get(key).push(e);
+        }
+
+        const summary = document.createElement("div");
+        summary.textContent = `全 ${historyEntries.length}件 ・ お気に入り ${favorites}件 ・ 今日 ${today}件 ・ 今週 ${week}件 ・ 今月 ${month}件`;
+        box.appendChild(summary);
+
+        const statusRow = document.createElement("div");
+        statusRow.className = "sub";
+        const total = historyEntries.length || 1;
+        statusRow.textContent = `再生: ${statusCounts.playing || 0}件 (${Math.round((statusCounts.playing || 0) / total * 100)}%) ・ `
+          + `失敗: ${statusCounts.failed || 0}件 ・ 不明: ${statusCounts.unknown || 0}件 ・ 確認中: ${statusCounts.loading || 0}件`;
+        box.appendChild(statusRow);
+
+        const worldRows = Array.from(byWorld.entries())
+          .map(function ([world, list]) {
+            return { world: world, list: list };
+          })
+          .sort(function (a, b) { return b.list.length - a.list.length; })
+          .slice(0, 5);
+        for (const { world, list } of worldRows) {
+          const last = list.map(function (e) { return e.detected_at; }).sort().pop();
+          const row = document.createElement("div");
+          row.textContent = `${world}: ${list.length}件（直近 ${last || "-"}）`;
+          box.appendChild(row);
+          const videoCounts = new Map();
+          for (const e of list) {
+            const key = e.content_key || e.url;
+            videoCounts.set(key, (videoCounts.get(key) || 0) + 1);
+          }
+          const top = Array.from(videoCounts.entries())
+            .sort(function (a, b) { return b[1] - a[1]; })
+            .slice(0, 3);
+          for (const [key, count] of top) {
+            const sample = list.find(function (e) { return (e.content_key || e.url) === key; });
+            const title = (sample && sample.metadata && sample.metadata.title) || key;
+            const sub = document.createElement("div");
+            sub.className = "sub";
+            sub.textContent = `よく再生: ${title}（${count}回）`;
+            box.appendChild(sub);
+          }
+        }
+
+        const topVideos = Array.from(byVideo.entries())
+          .map(function ([key, list]) {
+            const sample = list[0];
+            return {
+              key: key,
+              count: list.length,
+              title: (sample.metadata && sample.metadata.title) || key
+            };
+          })
+          .sort(function (a, b) { return b.count - a.count; })
+          .slice(0, 5);
+        if (topVideos.length > 0) {
+          const head = document.createElement("div");
+          head.textContent = "よく再生された動画";
+          box.appendChild(head);
+          for (const v of topVideos) {
+            const sub = document.createElement("div");
+            sub.className = "sub";
+            sub.textContent = `${v.title}（${v.count}回）`;
+            box.appendChild(sub);
+          }
+        }
+      }
+
+      function currentHistoryFilterParams() {
+        const params = new URLSearchParams();
+        if (searchQuery.trim()) params.set("q", searchQuery.trim());
+        if (favoriteOnly) params.set("favorite", "true");
+        if (worldFilter) params.set("world", worldFilter);
+        return params;
+      }
+
+      function updateExportPreview(filtered) {
+        const el = document.getElementById("export-preview");
+        if (filtered.length === 0) {
+          el.textContent = "出力対象: 0件（条件に一致する履歴がありません）";
+          return;
+        }
+        const dates = filtered.map(function (e) { return e.detected_at; }).sort();
+        el.textContent = `出力対象: ${filtered.length}件（${dates[0]} 〜 ${dates[dates.length - 1]}）`;
+      }
+
+      function downloadExport(format) {
+        const params = currentHistoryFilterParams();
+        params.set("format", format);
+        if (document.getElementById("export-mask").checked) {
+          params.set("mask", "true");
+        }
+        const a = document.createElement("a");
+        a.href = "/api/history/export?" + params.toString();
+        a.download = "";
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        document.getElementById("export-feedback").textContent =
+          `エクスポートを開始しました（${format.toUpperCase()}）`;
+      }
+
+      async function bulkDeleteHistory() {
+        const targets = historyEntries.filter(function (e) { return !e.favorite; });
+        if (targets.length === 0) {
+          document.getElementById("export-feedback").textContent =
+            "削除できる履歴（お気に入り以外）はありません";
+          return;
+        }
+        if (!window.confirm(`お気に入り以外の履歴 ${targets.length}件をすべて削除しますか？\nお気に入りは残ります。この操作は取り消せません。`)) {
+          return;
+        }
+        try {
+          const resp = await fetch("/api/history", {
+            method: "DELETE",
+            headers: csrfHeaders()
+          });
+          if (!resp.ok) {
+            document.getElementById("export-feedback").textContent = "削除に失敗しました";
+            return;
+          }
+          const data = await resp.json();
+          document.getElementById("export-feedback").textContent =
+            `${data.deleted}件を削除しました（残り ${data.remaining}件）`;
+          loadInitialHistory();
+        } catch (err) {
+          document.getElementById("export-feedback").textContent = "削除に失敗しました";
+          console.error("Failed to bulk-delete history:", err);
+        }
+      }
+
       function upsertHistoryEntry(entry) {
         if (!entry) return;
         const idx = historyEntries.findIndex(function (e) { return e.id === entry.id; });
@@ -718,7 +2234,15 @@
         } else {
           historyEntries.unshift(entry);
           if (historyEntries.length > 1000) {
-            historyEntries.pop();
+            // Favorites survive the cap (§9.1): drop the oldest
+            // non-favorite first.
+            for (let i = historyEntries.length - 1; i >= 0; i--) {
+              if (!historyEntries[i].favorite) {
+                historyEntries.splice(i, 1);
+                break;
+              }
+            }
+            if (historyEntries.length > 1000) historyEntries.pop();
           }
         }
         renderHistory();
@@ -760,6 +2284,10 @@
           upsertHistoryEntry(ev.entry);
           return;
         }
+        if (ev.kind === "favorite_changed") {
+          upsertHistoryEntry(ev.entry);
+          return;
+        }
         if (ev.kind === "history_snapshot") {
           historyEntries = Array.isArray(ev.entries) ? ev.entries : [];
           updateDetailedModeUi(ev.detailed_log_mode);
@@ -767,6 +2295,20 @@
         }
         if (ev.kind === "detailed_mode") {
           updateDetailedModeUi(ev.enabled);
+          return;
+        }
+        if (ev.kind === "config_changed") {
+          handleConfigChanged(ev);
+          return;
+        }
+        if (ev.kind === "status_changed") {
+          handleStatusChanged(ev);
+          return;
+        }
+        if (ev.kind === "rejected_domain") {
+          // A rejection was recorded/updated (or allowed/ignored): reload
+          // the list and badge from the server.
+          loadRejected();
           return;
         }
         if (!ev.url) return;
@@ -812,7 +2354,7 @@
         try {
           await fetch("/api/detailed-mode", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: { "Content-Type": "application/json", ...csrfHeaders() },
             body: JSON.stringify({ enabled: nextVal })
           });
         } catch (err) {
@@ -824,7 +2366,10 @@
         importHistoryBtn.disabled = true;
         importFeedbackEl.textContent = "読み込み中...";
         try {
-          const resp = await fetch("/api/history/import", { method: "POST" });
+          const resp = await fetch("/api/history/import", {
+            method: "POST",
+            headers: csrfHeaders()
+          });
           if (!resp.ok) {
             importFeedbackEl.textContent = "読み込みに失敗しました";
             return;
@@ -845,6 +2390,28 @@
         searchQuery = historySearchEl.value || "";
         renderHistory();
       });
+
+      document.getElementById("favorite-filter-btn").addEventListener("click", function () {
+        favoriteOnly = !favoriteOnly;
+        const btn = document.getElementById("favorite-filter-btn");
+        btn.textContent = favoriteOnly ? "★ お気に入りのみ" : "☆ お気に入りのみ";
+        btn.classList.toggle("active", favoriteOnly);
+        btn.setAttribute("aria-pressed", favoriteOnly ? "true" : "false");
+        renderHistory();
+      });
+
+      document.getElementById("world-filter").addEventListener("change", function (e) {
+        worldFilter = e.target.value || "";
+        renderHistory();
+      });
+
+      document.getElementById("export-json-btn").addEventListener("click", function () {
+        downloadExport("json");
+      });
+      document.getElementById("export-csv-btn").addEventListener("click", function () {
+        downloadExport("csv");
+      });
+      document.getElementById("bulk-delete-btn").addEventListener("click", bulkDeleteHistory);
 
       manualBtn.addEventListener("click", function () {
         if (currentUrl) {
@@ -880,6 +2447,9 @@
       }
 
       loadInitialHistory();
+      loadRejected();
+      updateMonitoringPill();
+      activateTab(initialTab(), { force: true });
       connect();
     })();
   </script>

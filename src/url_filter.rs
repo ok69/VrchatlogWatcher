@@ -145,6 +145,9 @@ impl std::fmt::Display for RejectReason {
 pub fn validate_url(raw_url: &str, allowed_domains: &[String]) -> Result<String, RejectReason> {
     let parsed = Url::parse(raw_url).map_err(|e| RejectReason::InvalidUrl(e.to_string()))?;
 
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(RejectReason::InvalidUrl("credentials are not allowed".into()));
+    }
     let scheme = parsed.scheme();
     if scheme != "http" && scheme != "https" {
         return Err(RejectReason::DisallowedScheme(scheme.to_string()));
@@ -189,6 +192,11 @@ impl UrlDebouncer {
             cooldown,
             recent: HashMap::new(),
         }
+    }
+
+    /// Updates the cooldown window (hot reload, DESIGN.md §7.2).
+    pub fn set_cooldown(&mut self, cooldown: Duration) {
+        self.cooldown = cooldown;
     }
 
     /// Returns `true` if `url` should be opened now (and records `now`), or `false` if debounced.
@@ -293,6 +301,23 @@ mod tests {
     }
 
     #[test]
+    fn debouncer_cooldown_can_be_updated() {
+        let mut debouncer = UrlDebouncer::new(Duration::from_secs(15));
+        let t0 = Instant::now();
+        assert!(debouncer.check_and_record("https://youtu.be/abc", t0));
+        assert!(!debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(5)));
+
+        // Zero cooldown disables dedup entirely.
+        debouncer.set_cooldown(Duration::from_secs(0));
+        assert!(debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(6)));
+
+        // A longer cooldown applies from the last recorded sighting (t0).
+        debouncer.set_cooldown(Duration::from_secs(60));
+        assert!(!debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(7)));
+        assert!(debouncer.check_and_record("https://youtu.be/abc", t0 + Duration::from_secs(61)));
+    }
+
+    #[test]
     fn detects_playback_success_and_failure_from_vrchat_logs() {
         assert_eq!(
             detect_playback_outcome(
@@ -348,5 +373,17 @@ mod tests {
             detect_playback_outcome("2026.12.14 06:59:16 Error - [AVProVideo] No MediaReference specified"),
             None
         );
+    }
+
+    #[test]
+    fn reject_credentials_before_domain_matching() {
+        let allowed = vec!["media.invalid".to_string()];
+        for domains in [&allowed[..], &[]] {
+            for input in ["https://demo@media.invalid/v", "https://demo:test@media.invalid/v",
+                          "https://:test@media.invalid/v"] {
+                assert!(matches!(validate_url(input, domains), Err(RejectReason::InvalidUrl(_))));
+            }
+            assert!(validate_url("https://media.invalid/v?q=a@b", domains).is_ok());
+        }
     }
 }
