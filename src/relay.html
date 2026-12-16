@@ -667,6 +667,7 @@
         </select>
         <span id="history-count" class="meta"></span>
       </div>
+      <div id="favorite-error" role="alert"></div>
       <ul id="history-list" class="history-list">
         <li class="history-empty">履歴はありません</li>
       </ul>
@@ -686,6 +687,10 @@
         <button id="export-json-btn" type="button" class="secondary-btn">JSONで保存</button>
         <button id="export-csv-btn" type="button" class="secondary-btn">CSVで保存</button>
         <button id="bulk-delete-btn" type="button" class="secondary-btn">お気に入り以外をすべて削除</button>
+      </div>
+      <div class="check-row">
+        <input id="export-mask" type="checkbox" />
+        <label for="export-mask">URL・ワールド名・タイトルを伏せる（同じ値は同じ置換名）</label>
       </div>
       <div id="export-feedback" class="meta"></div>
       <p class="meta">エクスポートは画面の絞り込み条件に従います。ローカルパスやログ行番号は含まれません。</p>
@@ -799,6 +804,10 @@
         <div class="check-row">
           <input id="set-detailed-log" type="checkbox" />
           <label for="set-detailed-log">詳細ログモード（履歴にタイトル・サムネイルを表示）</label>
+        </div>
+        <div class="check-row">
+          <input id="set-catch-up" type="checkbox" />
+          <label for="set-catch-up">起動時に停止中のログを追いかける（履歴のみ・ブラウザは開かない）</label>
         </div>
 
         <div class="form-section">通知</div>
@@ -1109,6 +1118,7 @@
         setFieldValue("set-file-check", cfg.file_check_interval_sec);
         setFieldChecked("set-auto-mute", cfg.auto_mute_browser);
         setFieldChecked("set-detailed-log", cfg.detailed_log_mode);
+        setFieldChecked("set-catch-up", cfg.catch_up_on_startup);
         const n = cfg.notifications || {};
         setFieldChecked("set-notif-enabled", n.enabled);
         setFieldChecked("set-notif-video-changed", n.video_changed);
@@ -1139,6 +1149,7 @@
         cfg.file_check_interval_sec = Number(fieldValue("set-file-check"));
         cfg.auto_mute_browser = fieldChecked("set-auto-mute");
         cfg.detailed_log_mode = fieldChecked("set-detailed-log");
+        cfg.catch_up_on_startup = fieldChecked("set-catch-up");
         cfg.notifications = {
           enabled: fieldChecked("set-notif-enabled"),
           video_changed: fieldChecked("set-notif-video-changed"),
@@ -1210,7 +1221,8 @@
             if (stResp.ok) {
               const st = await stResp.json();
               if (st.config_error) {
-                settingsConfigErrorEl.textContent = "設定ファイルに問題があるため、直前の正常な設定で動作しています: " + st.config_error;
+                const fallback = st.using_defaults ? "既定の設定" : "直前の正常な設定";
+                settingsConfigErrorEl.textContent = "設定ファイルに問題があるため、" + fallback + "で動作しています。 " + st.config_error;
                 settingsConfigErrorEl.classList.add("visible");
               } else {
                 settingsConfigErrorEl.classList.remove("visible");
@@ -1539,12 +1551,17 @@
         }
       }
 
+      function canReprocess(ev) {
+        const age = Math.floor(Date.now() / 1000) - ev.last_seen_unix;
+        return ev.last_seen_unix > 0 && age >= 0 && age <= 300;
+      }
+
       function openAllowModal(ev) {
         allowTarget = ev;
         document.getElementById("allow-modal-domain").textContent = ev.suggested_domain || ev.host || "";
         document.getElementById("allow-modal-url").textContent = ev.url || "";
-        // Reprocessing is offered only when the latest URL is under 5 minutes old (§5.2).
-        const recent = ev.last_seen_unix && (Date.now() / 1000 - ev.last_seen_unix) <= 300;
+        // Reprocessing is offered only when the latest URL is at most 5 minutes old (§5.2).
+        const recent = canReprocess(ev);
         document.getElementById("allow-modal-reprocess-row").style.display = recent ? "" : "none";
         document.getElementById("allow-modal-reprocess").checked = true;
         document.getElementById("allow-modal-feedback").textContent = "";
@@ -1566,7 +1583,7 @@
         const ev = allowTarget;
         const reprocessRow = document.getElementById("allow-modal-reprocess-row");
         const reprocess = document.getElementById("allow-modal-reprocess").checked
-          && reprocessRow.style.display !== "none";
+          && reprocessRow.style.display !== "none" && canReprocess(ev);
         const feedback = document.getElementById("allow-modal-feedback");
         feedback.textContent = "許可しています...";
         try {
@@ -1966,6 +1983,7 @@
       }
 
       async function toggleFavorite(item, btn) {
+        document.getElementById("favorite-error").textContent = "";
         if (btn) btn.disabled = true;
         try {
           const resp = await fetch(`/api/history/${encodeURIComponent(item.id)}`, {
@@ -1974,12 +1992,13 @@
             body: JSON.stringify({ favorite: !item.favorite })
           });
           if (!resp.ok) {
-            console.error("Failed to toggle favorite:", resp.status);
+            throw new Error("Favorite save failed: " + resp.status);
             return;
           }
           const updated = await resp.json();
           upsertHistoryEntry(updated);
         } catch (err) {
+          document.getElementById("favorite-error").textContent = "お気に入りを保存できませんでした。";
           console.error("Failed to toggle favorite:", err);
         } finally {
           if (btn) btn.disabled = false;
@@ -2165,6 +2184,9 @@
       function downloadExport(format) {
         const params = currentHistoryFilterParams();
         params.set("format", format);
+        if (document.getElementById("export-mask").checked) {
+          params.set("mask", "true");
+        }
         const a = document.createElement("a");
         a.href = "/api/history/export?" + params.toString();
         a.download = "";

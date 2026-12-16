@@ -106,6 +106,66 @@ fn is_status(v: &Value, status: &str) -> bool {
         && v.get("status").and_then(|s| s.as_str()) == Some(status)
 }
 
+/// Current local wall-clock time as a VRChat log timestamp
+/// (`YYYY.MM.DD HH:MM:SS`). VRChat timestamps are local time, and the tool
+/// ages catch-up events against the same local clock, so this helper reads
+/// the system local time on both platforms.
+fn now_log_timestamp() -> String {
+    #[cfg(unix)]
+    {
+        unsafe {
+            let now = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            if libc::localtime_r(&now, &mut tm).is_null() {
+                panic!("localtime_r failed");
+            }
+            format!(
+                "{:04}.{:02}.{:02} {:02}:{:02}:{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday,
+                tm.tm_hour,
+                tm.tm_min,
+                tm.tm_sec
+            )
+        }
+    }
+    #[cfg(windows)]
+    {
+        let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+        format!(
+            "{:04}.{:02}.{:02} {:02}:{:02}:{:02}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        panic!("unsupported platform for local log timestamps")
+    }
+}
+
+/// `2026.12.16 10:00:00` -> `2026/12/16 10:00:00` (history display form).
+fn log_timestamp_to_display(stamp: &str) -> String {
+    stamp.replace('.', "/")
+}
+
+fn spawn_child(dir: &PathBuf, config_path: &PathBuf) -> Child {
+    let stdout_file = fs::File::create(dir.join("server-stdout.log")).unwrap();
+    let stderr_file = fs::File::create(dir.join("server-stderr.log")).unwrap();
+    // Cargo provides the exact target path, including the Windows .exe suffix.
+    let mut command = Command::new(env!("CARGO_BIN_EXE_vrchat-url-relay"));
+    #[cfg(windows)]
+    command.env("APPDATA", dir);
+    command
+        .arg("--config")
+        .arg(config_path)
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()
+        .expect("spawn vrchat-url-relay")
+}
+
 /// A running binary instance with a mocked log dir and a recorder script
 /// standing in for the browser command.
 struct TestApp {
@@ -116,6 +176,7 @@ struct TestApp {
     port: u16,
     log_file: PathBuf,
     opened_file: PathBuf,
+    config_path: PathBuf,
     child: Child,
     ws: Option<WsStream>,
     http: reqwest::Client,
@@ -162,20 +223,7 @@ impl TestApp {
         let config_path = dir.join("config.json");
         fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
 
-        let stdout_file = fs::File::create(dir.join("server-stdout.log")).unwrap();
-        let stderr_file = fs::File::create(dir.join("server-stderr.log")).unwrap();
-        // Cargo provides the exact target path, including the Windows .exe suffix.
-        let mut command = Command::new(env!("CARGO_BIN_EXE_vrchat-url-relay"));
-        #[cfg(windows)]
-        command.env("APPDATA", &dir);
-        let child = command
-            .arg("--config")
-            .arg(&config_path)
-            .env("RUST_LOG", "info")
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
-            .spawn()
-            .expect("spawn vrchat-url-relay");
+        let child = spawn_child(&dir, &config_path);
 
         let app = Self {
             #[cfg(windows)]
@@ -184,12 +232,42 @@ impl TestApp {
             port,
             log_file,
             opened_file,
+            config_path,
             child,
             ws: None,
             http: reqwest::Client::new(),
         };
         app.wait_for_server().await;
         app
+    }
+
+    /// Stops the binary (the log directory, history and cursor files stay).
+    fn stop(&mut self) {
+        self.ws = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Rewrites `config.json` with a fresh port and starts the binary again
+    /// on the same directory, as a user restart would.
+    async fn restart(&mut self) {
+        self.stop();
+        let mut config: Value =
+            serde_json::from_str(&fs::read_to_string(&self.config_path).unwrap()).unwrap();
+        let port = free_port();
+        config["local_server_port"] = Value::from(port);
+        fs::write(
+            &self.config_path,
+            serde_json::to_string_pretty(&config).unwrap(),
+        )
+        .unwrap();
+        self.port = port;
+        self.child = spawn_child(&self.dir, &self.config_path);
+        self.wait_for_server().await;
+    }
+
+    fn cursor_file(&self) -> PathBuf {
+        self.dir.join("log_cursors.json")
     }
 
     fn server_log_tail(&self) -> String {
@@ -609,4 +687,351 @@ async fn history_import_from_past_logs() {
     assert_eq!(entry["playback_status"], "playing");
     assert_eq!(entry["world_name"], "Import World");
     assert!(app.history_file().exists());
+}
+
+#[tokio::test]
+async fn cursor_resume_records_missed_urls_in_history_without_opening_browser() {
+    let mut app = TestApp::spawn("resume", SEED_LOG).await;
+    app.connect_ws().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let live_stamp = now_log_timestamp();
+    app.append_log(&format!(
+        "{live_stamp} Log        -  [AVProVideo] Opening https://youtu.be/cursorlive\n"
+    ));
+    app.wait_ws(Duration::from_secs(5), |v| {
+        is_url_event(v, "https://youtu.be/cursorlive")
+    })
+    .await;
+    // The committed cursor is written before the URL is dispatched.
+    assert!(
+        app.cursor_file().is_file(),
+        "log_cursors.json must be persisted{}",
+        app.server_log_tail()
+    );
+
+    // Stop the tool; VRChat keeps writing. One URL is recent, one is old.
+    app.stop();
+    let recent_stamp = now_log_timestamp();
+    app.append_log(&format!(
+        "{recent_stamp} Log        -  [AVProVideo] Opening https://youtu.be/catchrecent\n"
+    ));
+    app.append_log(
+        "2026.12.15 00:00:02 Log        -  [AVProVideo] Opening https://youtu.be/catchold\n",
+    );
+    // No browser may be launched for catch-up data.
+    let _ = fs::remove_file(&app.opened_file);
+
+    app.restart().await;
+
+    let hist = app
+        .wait_history(Duration::from_secs(8), |h| {
+            h["entries"]
+                .as_array()
+                .map(|e| e.iter().any(|x| x["url"] == "https://youtu.be/catchrecent"))
+                .unwrap_or(false)
+        })
+        .await;
+    let entries = hist["entries"].as_array().unwrap();
+    let entry = entries
+        .iter()
+        .find(|x| x["url"] == "https://youtu.be/catchrecent")
+        .expect("recent catch-up URL must be recorded");
+    // History only: unknown status, original log time, no playing state.
+    assert_eq!(entry["playback_status"], "unknown");
+    assert_eq!(entry["detected_at"], log_timestamp_to_display(&recent_stamp));
+    assert_eq!(entry["line_number"], 3);
+    // Catch-up entries carry a content id too.
+    assert_eq!(
+        entry["event_id"].as_str().unwrap_or_default().len(),
+        64,
+        "content id expected: {entry}"
+    );
+    // The URL older than five minutes is not reprocessed at all.
+    assert!(
+        !entries
+            .iter()
+            .any(|x| x["url"] == "https://youtu.be/catchold"),
+        "old catch-up URL must be skipped: {entries:?}"
+    );
+    // Nothing was opened: catch-up must never drive the browser.
+    assert!(
+        !app.opened_file.exists(),
+        "catch-up must not launch the browser"
+    );
+    // The cursor reaches the end of the file, so a restart does not
+    // reprocess these entries again. The last event is confirmed only after
+    // the quiet grace, hence the wait.
+    let len = fs::metadata(&app.log_file).unwrap().len();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let cursors: Value =
+            serde_json::from_str(&fs::read_to_string(app.cursor_file()).unwrap()).unwrap();
+        if cursors["sources"][0]["committed_offset"].as_u64() == Some(len) {
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!(
+                "cursor never reached EOF ({len}): {cursors}{}",
+                app.server_log_tail()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn catch_up_disabled_skips_urls_written_while_stopped() {
+    let mut app = TestApp::spawn("nocatchup", SEED_LOG).await;
+    app.connect_ws().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let live_stamp = now_log_timestamp();
+    app.append_log(&format!(
+        "{live_stamp} Log        -  [AVProVideo] Opening https://youtu.be/firstlive\n"
+    ));
+    app.wait_ws(Duration::from_secs(5), |v| {
+        is_url_event(v, "https://youtu.be/firstlive")
+    })
+    .await;
+
+    app.stop();
+    let recent_stamp = now_log_timestamp();
+    app.append_log(&format!(
+        "{recent_stamp} Log        -  [AVProVideo] Opening https://youtu.be/skipped\n"
+    ));
+    let mut config: Value =
+        serde_json::from_str(&fs::read_to_string(&app.config_path).unwrap()).unwrap();
+    config["catch_up_on_startup"] = Value::from(false);
+    fs::write(
+        &app.config_path,
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    app.restart().await;
+    app.connect_ws().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A live URL appended now is still detected...
+    let after_stamp = now_log_timestamp();
+    app.append_log(&format!(
+        "{after_stamp} Log        -  [AVProVideo] Opening https://youtu.be/afterrestart\n"
+    ));
+    app.wait_ws(Duration::from_secs(5), |v| {
+        is_url_event(v, "https://youtu.be/afterrestart")
+    })
+    .await;
+
+    // ...while the URL written while stopped stayed out of the history.
+    let hist = app.history().await;
+    let entries = hist["entries"].as_array().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|x| x["url"] == "https://youtu.be/afterrestart")
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|x| x["url"] == "https://youtu.be/skipped"),
+        "catch-up disabled must not replay missed URLs: {entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn history_import_is_idempotent_and_resumes_after_restart() {
+    // Two historical URLs, written before the tool starts (the live watcher
+    // baselines at EOF, so only the importer sees them).
+    let seed = concat!(
+        "2026.12.15 00:01:00 Debug - [Behaviour] Entering Room: Import World\n",
+        "2026.12.15 00:01:05 Debug - [Video Playback] Attempting to resolve URL 'https://youtu.be/import1'\n",
+        "2026.12.15 00:01:10 Debug - [AVProVideo] Using playback path: MF-MediaEngine-Hardware\n",
+        "2026.12.15 00:02:00 Debug - [Video Playback] Attempting to resolve URL 'https://youtu.be/import2'\n",
+        "2026.12.15 00:02:05 Debug - [AVProVideo] Error: Loading failed.\n",
+    );
+    let mut app = TestApp::spawn("import_incremental", seed).await;
+    let token = app.csrf_token().await;
+
+    let first: Value = app
+        .http
+        .post(format!("http://127.0.0.1:{}/api/history/import", app.port))
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(first["added"], 2);
+    assert_eq!(first["total"], 2);
+    // Sparse import progress is persisted next to config.json.
+    assert!(
+        app.dir.join("import_checkpoints.json").is_file(),
+        "import_checkpoints.json must be written{}",
+        app.server_log_tail()
+    );
+
+    // Re-running the import neither duplicates entries nor rescans the file.
+    let second: Value = app
+        .http
+        .post(format!("http://127.0.0.1:{}/api/history/import", app.port))
+        .header("X-CSRF-Token", &token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(second["added"], 0);
+    assert_eq!(second["total"], 2);
+
+    // A URL appended while the tool is stopped is picked up from the
+    // checkpoint on the next import (live catch-up is disabled so only the
+    // importer can add it).
+    app.stop();
+    app.append_log(
+        "2026.12.15 00:03:00 Debug - [Video Playback] Attempting to resolve URL 'https://youtu.be/import3'\n",
+    );
+    let mut config: Value =
+        serde_json::from_str(&fs::read_to_string(&app.config_path).unwrap()).unwrap();
+    config["catch_up_on_startup"] = Value::from(false);
+    fs::write(
+        &app.config_path,
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    app.restart().await;
+
+    let token = app.csrf_token().await;
+    let third: Value = app
+        .http
+        .post(format!("http://127.0.0.1:{}/api/history/import", app.port))
+        .header("X-CSRF-Token", token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(third["added"], 1, "{}", app.server_log_tail());
+    assert_eq!(third["total"], 3);
+
+    // Each URL appears exactly once.
+    let hist = app.history().await;
+    let entries = hist["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    // Every entry carries a deterministic SHA-256 content id, and the ids
+    // are unique within the history.
+    let mut ids = std::collections::HashSet::new();
+    for entry in entries {
+        let id = entry["event_id"].as_str().unwrap_or_default();
+        assert_eq!(id.len(), 64, "content id expected: {entry}");
+        assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(ids.insert(id.to_string()), "duplicate event id: {entry}");
+    }
+    for url in [
+        "https://youtu.be/import1",
+        "https://youtu.be/import2",
+        "https://youtu.be/import3",
+    ] {
+        assert_eq!(
+            entries.iter().filter(|e| e["url"] == url).count(),
+            1,
+            "expected exactly one {url}: {entries:?}"
+        );
+    }
+    let import1 = entries
+        .iter()
+        .find(|e| e["url"] == "https://youtu.be/import1")
+        .unwrap();
+    assert_eq!(import1["playback_status"], "playing");
+    let import2 = entries
+        .iter()
+        .find(|e| e["url"] == "https://youtu.be/import2")
+        .unwrap();
+    assert_eq!(import2["playback_status"], "failed");
+}
+
+const IMPORT_RETRY_LOG: &str =
+    "2026.12.15 00:02:00 Debug - [AVProVideo] Opening https://youtu.be/importretry\n";
+
+async fn call_history_import(app: &TestApp) -> (u16, String) {
+    let token = app.csrf_token().await;
+    let response = app
+        .http
+        .post(format!("http://127.0.0.1:{}/api/history/import", app.port))
+        .header("X-CSRF-Token", token)
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
+async fn assert_import_counts(app: &TestApp, added: u64, total: u64) {
+    let (status, body) = call_history_import(app).await;
+    assert_eq!(status, 200, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["added"], added, "{response:?}");
+    assert_eq!(response["total"], total, "{response:?}");
+}
+
+fn assert_one_persisted_import(app: &TestApp) {
+    let entries: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(app.history_file()).unwrap()).unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["url"], "https://youtu.be/importretry");
+    assert!(!app.opened_file.exists(), "history import must not launch a browser");
+}
+
+async fn assert_import_recovers_after_history_write_failure(restart: bool) {
+    let mut app = TestApp::spawn("import_save_retry", IMPORT_RETRY_LOG).await;
+    let history_temp = app.history_file().with_extension("json.tmp");
+    let checkpoints = app.dir.join("import_checkpoints.json");
+    fs::create_dir(&history_temp).unwrap();
+
+    let (status, body) = call_history_import(&app).await;
+    assert_eq!(status, 500, "failed history save was reported as success: {body}");
+    assert!(!app.history_file().exists(), "history was not written");
+    assert!(!checkpoints.exists(), "unsaved history advanced its checkpoint");
+    assert_eq!(app.history().await["entries"].as_array().unwrap().len(), 0);
+
+    fs::remove_dir(history_temp).unwrap();
+    if restart {
+        app.restart().await;
+    }
+    assert_import_counts(&app, 1, 1).await;
+    assert_one_persisted_import(&app);
+    assert!(checkpoints.is_file());
+    assert_import_counts(&app, 0, 1).await;
+    assert_one_persisted_import(&app);
+}
+
+#[tokio::test]
+async fn history_import_retries_failed_save_in_same_process() {
+    assert_import_recovers_after_history_write_failure(false).await;
+}
+
+#[tokio::test]
+async fn history_import_retries_failed_save_after_restart() {
+    assert_import_recovers_after_history_write_failure(true).await;
+}
+
+#[tokio::test]
+async fn history_import_dedupes_after_checkpoint_write_failure() {
+    let mut app = TestApp::spawn("import_checkpoint_retry", IMPORT_RETRY_LOG).await;
+    let checkpoints = app.dir.join("import_checkpoints.json");
+    let checkpoint_temp = checkpoints.with_extension("json.tmp");
+    fs::create_dir(&checkpoint_temp).unwrap();
+
+    assert_import_counts(&app, 1, 1).await;
+    assert_one_persisted_import(&app);
+    assert!(!checkpoints.exists(), "checkpoint failure was not exercised");
+    assert_import_counts(&app, 0, 1).await;
+    assert_one_persisted_import(&app);
+
+    fs::remove_dir(checkpoint_temp).unwrap();
+    app.restart().await;
+    assert_import_counts(&app, 0, 1).await;
+    assert_one_persisted_import(&app);
+    assert!(checkpoints.is_file(), "safe retry did not save the checkpoint");
 }

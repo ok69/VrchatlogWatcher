@@ -82,6 +82,7 @@ pub fn save_app_state(path: &Path, state: &AppStateFile) -> io::Result<()> {
     }
     let json = serde_json::to_string_pretty(state)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    crate::data_file::preserve_corrupt::<AppStateFile>(path)?;
     let tmp_path = path.with_extension("json.tmp");
     {
         let mut file = fs::File::create(&tmp_path)?;

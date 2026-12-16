@@ -30,6 +30,7 @@ pub struct ConfigSnapshot {
     /// Last load/validation failure, if the running config is a fallback.
     /// `None` means the running config came from the file (or defaults).
     pub config_error: Option<String>,
+    pub using_defaults: bool,
 }
 
 /// Generation-numbered configuration store shared across tasks.
@@ -61,6 +62,7 @@ impl ConfigService {
                 generation: 1,
                 config,
                 config_error: None,
+                using_defaults: false,
             },
         )
     }
@@ -86,6 +88,7 @@ impl ConfigService {
                             generation: 1,
                             config: cfg,
                             config_error: None,
+                            using_defaults: false,
                         },
                     )
                 }
@@ -98,6 +101,7 @@ impl ConfigService {
                             generation: 1,
                             config: Config::default(),
                             config_error: Some(msg),
+                            using_defaults: true,
                         },
                     )
                 }
@@ -120,6 +124,7 @@ impl ConfigService {
                         generation: 1,
                         config: cfg,
                         config_error: None,
+                        using_defaults: false,
                     },
                 )
             }
@@ -137,6 +142,7 @@ impl ConfigService {
                                 generation: 1,
                                 config: last_good,
                                 config_error: Some(msg),
+                                using_defaults: false,
                             },
                         )
                     }
@@ -151,6 +157,7 @@ impl ConfigService {
                                 generation: 1,
                                 config: Config::default(),
                                 config_error: Some(msg),
+                                using_defaults: true,
                             },
                         )
                     }
@@ -218,6 +225,7 @@ impl ConfigService {
             generation: self.snapshot().generation + 1,
             config: new_config,
             config_error: None,
+            using_defaults: false,
         });
         *self.inner.write().expect("config snapshot lock") = snap.clone();
         let _ = self.notify_tx.send(snap.generation);
@@ -243,6 +251,7 @@ impl ConfigService {
                     generation: self.snapshot().generation + 1,
                     config: cfg,
                     config_error: None,
+                    using_defaults: false,
                 });
                 *self.inner.write().expect("config snapshot lock") = snap.clone();
                 let _ = self.notify_tx.send(snap.generation);
@@ -255,6 +264,7 @@ impl ConfigService {
                     generation: current.generation,
                     config: current.config.clone(),
                     config_error: Some(msg),
+                    using_defaults: current.using_defaults,
                 });
                 Err(err)
             }
@@ -341,6 +351,7 @@ mod tests {
         let svc = ConfigService::load_or_create(&cfg_path);
         let snap = svc.snapshot();
         assert_eq!(snap.config.cooldown_sec, 15);
+        assert!(snap.using_defaults);
         assert!(snap.config_error.is_some());
         assert!(snap.config_error.as_deref().unwrap().contains("cooldown_sec"));
         // The user's file is untouched.
@@ -366,6 +377,7 @@ mod tests {
         let svc = ConfigService::load_or_create(&cfg_path);
         let snap = svc.snapshot();
         assert_eq!(snap.config.cooldown_sec, 9);
+        assert!(!snap.using_defaults);
         assert!(snap.config_error.is_some());
         assert!(snap.config_error.as_deref().unwrap().contains("key must be a string"));
         // The broken file is untouched (the user fixes it, the app does not).

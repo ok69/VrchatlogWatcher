@@ -229,6 +229,7 @@ impl RejectedEventStore {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        crate::data_file::preserve_corrupt::<RejectedEventStore>(path)?;
         let tmp_path = path.with_extension("json.tmp");
         {
             let mut file = fs::File::create(&tmp_path)?;

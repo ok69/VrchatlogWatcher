@@ -41,6 +41,20 @@ pub struct UrlDetectedEvent {
     pub url: String,
     pub source_file: String,
     pub line_number: usize,
+    /// Timestamp of the log event (`YYYY/MM/DD HH:MM:SS`), when the line
+    /// carried one. Catch-up history entries keep the original time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_timestamp: Option<String>,
+    /// Content-addressed id of the log line this URL came from
+    /// (`crate::event_id`). Makes re-imports and catch-up replays
+    /// idempotent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
+    /// True when the event was recovered from data written while the tool
+    /// was not watching: history only, never an automatic browser open,
+    /// toast, or mute.
+    #[serde(default)]
+    pub catch_up: bool,
 }
 
 /// Real-time VRChat playback and browser mute status pushed to the relay page.
@@ -80,6 +94,10 @@ pub struct HistoryEntry {
     pub favorite_at: Option<String>,
     #[serde(default)]
     pub play_count_key: String,
+    /// Deterministic content id (SHA-256). Missing in pre-v0.2.1 files and
+    /// backfilled on load; see [`crate::event_id`].
+    #[serde(default)]
+    pub event_id: String,
 }
 
 impl HistoryEntry {
@@ -112,6 +130,7 @@ impl HistoryEntry {
             favorite: false,
             favorite_at: None,
             play_count_key: norm.content_key,
+            event_id: String::new(),
         }
     }
 
@@ -126,6 +145,20 @@ impl HistoryEntry {
         self.content_key = norm.content_key.clone();
         self.service = norm.service;
         self.play_count_key = norm.content_key;
+    }
+
+    /// Fills `event_id` when it is missing: an old history file, or an entry
+    /// created from a path without a byte range. Deterministic, so loading
+    /// the same file twice yields the same ids.
+    pub fn ensure_event_id(&mut self) {
+        if self.event_id.is_empty() {
+            self.event_id = crate::event_id::legacy_id(
+                &self.source_file,
+                self.line_number,
+                &self.url,
+                &self.detected_at,
+            );
+        }
     }
 
     /// Aggregation key for stats: the content key when known, else the URL.
@@ -210,6 +243,8 @@ pub struct AppState {
     /// Serializes history file writes so a newer snapshot can never be
     /// overwritten by an older one racing it.
     pub history_save_lock: Arc<Mutex<()>>,
+    /// Keeps concurrent imports from scanning the same checkpoint state.
+    pub history_import_lock: Arc<Mutex<()>>,
     /// Bounds concurrent metadata fetches (shared by single + batch enrich).
     pub metadata_semaphore: Arc<Semaphore>,
     pub history_path: Option<PathBuf>,
@@ -259,6 +294,11 @@ pub struct AppState {
     pub update_api_base: String,
     /// Path of `app_state.json` (update bookkeeping lives here).
     pub app_state_path: Option<PathBuf>,
+    /// Path of `import_checkpoints.json` (sparse past-log import progress).
+    pub import_checkpoint_path: Option<PathBuf>,
+    /// Path of `log_cursors.json` (read so imported event ids match the
+    /// live watcher's source generation).
+    pub log_cursor_path: Option<PathBuf>,
 }
 
 impl AppState {
@@ -285,6 +325,7 @@ impl AppState {
             detailed_log_mode: Arc::new(AtomicBool::new(detailed_log_mode)),
             metadata_client: build_metadata_client(),
             history_save_lock: Arc::new(Mutex::new(())),
+            history_import_lock: Arc::new(Mutex::new(())),
             metadata_semaphore: Arc::new(Semaphore::new(4)),
             history_path: None,
             log_dir: None,
@@ -307,6 +348,8 @@ impl AppState {
             update_check_lock: Arc::new(Mutex::new(())),
             update_api_base: GITHUB_API_BASE.to_string(),
             app_state_path: None,
+            import_checkpoint_path: None,
+            log_cursor_path: None,
         }
     }
 

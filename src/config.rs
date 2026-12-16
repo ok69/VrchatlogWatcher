@@ -137,6 +137,10 @@ pub struct Config {
     pub cdp_endpoint: String,
     pub auto_mute_browser: bool,
     pub detailed_log_mode: bool,
+    /// Reprocess log lines written while the tool was stopped (resume
+    /// catch-up). Catch-up events are recorded in history only and never
+    /// open a browser tab or trigger auto-mute. Default ON.
+    pub catch_up_on_startup: bool,
     pub notifications: NotificationSettings,
     pub updates: UpdateSettings,
     pub ui: UiSettings,
@@ -167,6 +171,8 @@ impl Default for Config {
             // `false` so full URLs are not logged by default. An explicit
             // value in an existing config.json is always respected.
             detailed_log_mode: false,
+            // Missing catch-up: do not lose URLs written while stopped.
+            catch_up_on_startup: true,
             notifications: NotificationSettings::default(),
             updates: UpdateSettings::default(),
             ui: UiSettings::default(),
@@ -500,6 +506,8 @@ mod tests {
         assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
         // Coordinator decision (DESIGN.md §19): new configs default to false.
         assert!(!cfg.detailed_log_mode);
+        // Catch-up is on by default so a restart does not drop URLs.
+        assert!(cfg.catch_up_on_startup);
         assert!(cfg.notifications.enabled);
         assert!(!cfg.notifications.video_changed);
         assert!(cfg.notifications.playback_failed);
@@ -538,6 +546,7 @@ mod tests {
         assert!(!created);
         // Explicit v1 value is respected, missing sections get v2 defaults.
         assert!(cfg.detailed_log_mode);
+        assert!(cfg.catch_up_on_startup);
         assert_eq!(cfg.schema_version, CONFIG_SCHEMA_VERSION);
         assert_eq!(cfg.notifications, NotificationSettings::default());
         assert_eq!(cfg.updates, UpdateSettings::default());
