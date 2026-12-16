@@ -951,3 +951,87 @@ async fn history_import_is_idempotent_and_resumes_after_restart() {
         .unwrap();
     assert_eq!(import2["playback_status"], "failed");
 }
+
+const IMPORT_RETRY_LOG: &str =
+    "2026.12.15 00:02:00 Debug - [AVProVideo] Opening https://youtu.be/importretry\n";
+
+async fn call_history_import(app: &TestApp) -> (u16, String) {
+    let token = app.csrf_token().await;
+    let response = app
+        .http
+        .post(format!("http://127.0.0.1:{}/api/history/import", app.port))
+        .header("X-CSRF-Token", token)
+        .send()
+        .await
+        .unwrap();
+    (response.status().as_u16(), response.text().await.unwrap())
+}
+
+async fn assert_import_counts(app: &TestApp, added: u64, total: u64) {
+    let (status, body) = call_history_import(app).await;
+    assert_eq!(status, 200, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["added"], added, "{response:?}");
+    assert_eq!(response["total"], total, "{response:?}");
+}
+
+fn assert_one_persisted_import(app: &TestApp) {
+    let entries: Vec<Value> =
+        serde_json::from_str(&fs::read_to_string(app.history_file()).unwrap()).unwrap();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert_eq!(entries[0]["url"], "https://youtu.be/importretry");
+    assert!(!app.opened_file.exists(), "history import must not launch a browser");
+}
+
+async fn assert_import_recovers_after_history_write_failure(restart: bool) {
+    let mut app = TestApp::spawn("import_save_retry", IMPORT_RETRY_LOG).await;
+    let history_temp = app.history_file().with_extension("json.tmp");
+    let checkpoints = app.dir.join("import_checkpoints.json");
+    fs::create_dir(&history_temp).unwrap();
+
+    let (status, body) = call_history_import(&app).await;
+    assert_eq!(status, 500, "failed history save was reported as success: {body}");
+    assert!(!app.history_file().exists(), "history was not written");
+    assert!(!checkpoints.exists(), "unsaved history advanced its checkpoint");
+    assert_eq!(app.history().await["entries"].as_array().unwrap().len(), 0);
+
+    fs::remove_dir(history_temp).unwrap();
+    if restart {
+        app.restart().await;
+    }
+    assert_import_counts(&app, 1, 1).await;
+    assert_one_persisted_import(&app);
+    assert!(checkpoints.is_file());
+    assert_import_counts(&app, 0, 1).await;
+    assert_one_persisted_import(&app);
+}
+
+#[tokio::test]
+async fn history_import_retries_failed_save_in_same_process() {
+    assert_import_recovers_after_history_write_failure(false).await;
+}
+
+#[tokio::test]
+async fn history_import_retries_failed_save_after_restart() {
+    assert_import_recovers_after_history_write_failure(true).await;
+}
+
+#[tokio::test]
+async fn history_import_dedupes_after_checkpoint_write_failure() {
+    let mut app = TestApp::spawn("import_checkpoint_retry", IMPORT_RETRY_LOG).await;
+    let checkpoints = app.dir.join("import_checkpoints.json");
+    let checkpoint_temp = checkpoints.with_extension("json.tmp");
+    fs::create_dir(&checkpoint_temp).unwrap();
+
+    assert_import_counts(&app, 1, 1).await;
+    assert_one_persisted_import(&app);
+    assert!(!checkpoints.exists(), "checkpoint failure was not exercised");
+    assert_import_counts(&app, 0, 1).await;
+    assert_one_persisted_import(&app);
+
+    fs::remove_dir(checkpoint_temp).unwrap();
+    app.restart().await;
+    assert_import_counts(&app, 0, 1).await;
+    assert_one_persisted_import(&app);
+    assert!(checkpoints.is_file(), "safe retry did not save the checkpoint");
+}

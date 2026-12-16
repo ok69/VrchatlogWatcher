@@ -1,10 +1,8 @@
-//! Sparse checkpoints for "過去ログから履歴を作成" (past-log import).
+//! Resume checkpoints for "過去ログから履歴を作成" (past-log import).
 //!
-//! A real VRChat log reached 76.8 MB / ~609k lines and the import used to
-//! index every line, stalling the app. The import now (a) pre-filters lines
-//! by purpose and (b) leaves a sparse checkpoint (`import_checkpoints.json`,
-//! next to `config.json`) every few megabytes, so a re-import resumes from
-//! the last scanned byte instead of crawling the file again.
+//! Scanning pre-filters lines by purpose, and records candidate progress in
+//! memory. The import saves `import_checkpoints.json` next to `config.json`
+//! only after successfully persisting the corresponding playback history.
 //!
 //! One checkpoint per source. A checkpoint whose `completed_size` equals the
 //! current file length means "this file was already fully imported" and the
@@ -23,9 +21,6 @@ pub const IMPORT_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum retained per-file checkpoints (oldest dropped first).
 pub const MAX_IMPORT_CHECKPOINTS: usize = 64;
-
-/// How many bytes are scanned between checkpoint writes ("sparse").
-pub const IMPORT_CHECKPOINT_INTERVAL_BYTES: u64 = 4 * 1024 * 1024;
 
 /// `import_checkpoints.json` lives next to `config.json`.
 pub fn default_import_checkpoint_path(config_path: &Path) -> PathBuf {

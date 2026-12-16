@@ -6,6 +6,7 @@ mod cdp;
 mod config;
 mod config_service;
 mod config_watcher;
+mod data_file;
 mod event_id;
 mod file_identity;
 mod history_export;
@@ -45,7 +46,7 @@ use crate::config::{default_config_path, Config, TabControlMode};
 use crate::config_service::ConfigService;
 use crate::history_store::{
     default_history_path, extract_entering_room, load_history_file, parse_vrchat_timestamp,
-    trim_history,
+    save_history_file, trim_history,
 };
 use crate::import_checkpoint::default_import_checkpoint_path;
 use crate::log_cursor::{default_cursor_path, CursorStore};
@@ -231,7 +232,13 @@ async fn run(notifications_available: bool) {
     match load_history_file(&history_path) {
         Ok(mut loaded) => {
             // Favorites survive the cap (§9.1).
+            let before = loaded.len();
             trim_history(&mut loaded);
+            if loaded.len() != before {
+                if let Err(err) = save_history_file(&history_path, &loaded) {
+                    warn!("Failed to persist trimmed history {}: {err}", history_path.display());
+                }
+            }
             let max_id = loaded.iter().map(|e| e.id).max().unwrap_or(0);
             state.next_history_id.store(max_id + 1, Ordering::SeqCst);
             let count = loaded.len();

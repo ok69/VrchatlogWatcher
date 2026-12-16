@@ -1,14 +1,12 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use tracing::{debug, info, warn};
 
 use crate::file_identity::{identity_of_path, path_key};
-use crate::import_checkpoint::{
-    ImportCheckpoint, ImportCheckpointStore, IMPORT_CHECKPOINT_INTERVAL_BYTES,
-};
+use crate::import_checkpoint::{ImportCheckpoint, ImportCheckpointStore};
 use crate::log_cursor::{boundary_hash_at, CursorStore};
 use crate::log_watcher::{is_vrchat_log_filename, open_shared_read};
 use crate::metadata::quick_metadata_hint;
@@ -79,6 +77,15 @@ pub fn load_history_file(path: &Path) -> io::Result<Vec<HistoryEntry>> {
 
 /// Persists playback history to `path` independently from VRChat log files.
 pub fn save_history_file(path: &Path, entries: &[HistoryEntry]) -> io::Result<()> {
+    write_history_file(path, entries, false)
+}
+
+/// Flushes the imported history before a checkpoint may advance.
+pub fn save_import_history_file(path: &Path, entries: &[HistoryEntry]) -> io::Result<()> {
+    write_history_file(path, entries, true)
+}
+
+fn write_history_file(path: &Path, entries: &[HistoryEntry], durable: bool) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -86,11 +93,26 @@ pub fn save_history_file(path: &Path, entries: &[HistoryEntry]) -> io::Result<()
     }
     let json = serde_json::to_string_pretty(entries)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    crate::data_file::preserve_corrupt::<Vec<HistoryEntry>>(path)?;
     let tmp_path = path.with_extension("json.tmp");
-    fs::write(&tmp_path, format!("{json}\n"))?;
+    if durable {
+        let mut file = File::create(&tmp_path)?;
+        writeln!(file, "{json}")?;
+        file.sync_all()?;
+    } else {
+        fs::write(&tmp_path, format!("{json}\n"))?;
+    }
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
-        fs::write(path, format!("{json}\n")).map_err(|_| err)?;
+        return Err(err);
+    }
+    #[cfg(unix)]
+    if durable {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        File::open(parent)?.sync_all()?;
     }
     Ok(())
 }
@@ -205,16 +227,13 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|(i, &byte)| byte == first && haystack[i..].starts_with(needle))
 }
 
-/// Options for a past-log import scan (pre-filter + sparse checkpoints).
+/// Options for a past-log import scan (pre-filter + resume checkpoints).
 #[derive(Debug, Clone)]
 pub struct ImportScanOptions<'a> {
     pub allowed_domains: &'a [String],
     pub cooldown_sec: u64,
-    /// Where to persist sparse checkpoints. `None` keeps everything in
-    /// memory (unit tests, or a caller without a config directory).
+    /// Where to read checkpoints and propose updated progress.
     pub checkpoint_path: Option<PathBuf>,
-    /// Bytes scanned between checkpoint writes.
-    pub checkpoint_interval_bytes: u64,
     /// `log_cursors.json`, used to read the source generation so imported
     /// event ids match the ones the live watcher produces.
     pub cursor_path: Option<PathBuf>,
@@ -227,7 +246,6 @@ impl<'a> ImportScanOptions<'a> {
             allowed_domains,
             cooldown_sec,
             checkpoint_path: None,
-            checkpoint_interval_bytes: IMPORT_CHECKPOINT_INTERVAL_BYTES,
             cursor_path: None,
         }
     }
@@ -238,25 +256,25 @@ impl<'a> ImportScanOptions<'a> {
         self
     }
 
-    /// Persists checkpoints to `path`.
+    /// Reads checkpoints from `path` and prepares pending updates.
     pub fn with_checkpoints(mut self, path: PathBuf) -> Self {
         self.checkpoint_path = Some(path);
         self
     }
 
-    /// Overrides the sparse write interval (tests use a tiny value).
-    #[cfg(test)]
-    pub fn with_interval_bytes(mut self, bytes: u64) -> Self {
-        self.checkpoint_interval_bytes = bytes.max(1);
-        self
-    }
 }
 
-/// Writes one sparse checkpoint (and the whole table when a path is set).
+/// The scan never writes checkpoints. Only the import commit may save them.
+#[derive(Debug, Default)]
+pub struct ImportScan {
+    pub candidates: Vec<ImportedCandidate>,
+    pub checkpoints: Option<(PathBuf, ImportCheckpointStore)>,
+}
+
+/// Stages one file's progress in memory for the import commit.
 #[allow(clippy::too_many_arguments)]
-fn write_import_checkpoint(
+fn stage_import_checkpoint(
     store: &mut ImportCheckpointStore,
-    checkpoint_path: Option<&Path>,
     hash_file: &mut File,
     source_key: &str,
     identity_kind: &str,
@@ -282,22 +300,19 @@ fn write_import_checkpoint(
             crate::rejected_events::now_unix(),
         )),
     });
-    if let Some(path) = checkpoint_path {
-        store.save(path)?;
-    }
     Ok(())
 }
 
-/// Scans past logs with the purpose filter and sparse checkpoints.
+/// Scans past logs with the purpose filter and leaves progress pending.
 pub fn scan_past_logs_with_options(
     log_dir: &Path,
     options: &ImportScanOptions<'_>,
-) -> io::Result<Vec<ImportedCandidate>> {
+) -> io::Result<ImportScan> {
     let allowed_domains = options.allowed_domains;
     let cooldown_sec = options.cooldown_sec;
     let entries = match fs::read_dir(log_dir) {
         Ok(e) => e,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(ImportScan::default()),
         Err(err) => return Err(err),
     };
 
@@ -331,8 +346,7 @@ pub fn scan_past_logs_with_options(
         Some(path) => CursorStore::load(path),
         None => CursorStore::default(),
     };
-    let checkpoint_path = options.checkpoint_path.as_deref();
-    let interval = options.checkpoint_interval_bytes.max(1);
+    let mut checkpoints_changed = false;
 
     for (file_name, path) in files {
         // Identity first: a copied/duplicated log at another path is a
@@ -399,7 +413,6 @@ pub fn scan_past_logs_with_options(
         }
 
         let mut consumed = start;
-        let mut last_saved = start;
         let mut buf = Vec::new();
 
         let mut active_idx: Option<usize> = None;
@@ -428,26 +441,6 @@ pub fn scan_past_logs_with_options(
             // before paying for UTF-8 decoding, timestamp parsing, and the
             // URL regex.
             if !is_import_interesting_line(&buf) {
-                // Sparse checkpoints still advance through skipped lines.
-                if consumed - last_saved >= interval {
-                    let saved = write_import_checkpoint(
-                        &mut checkpoints,
-                        checkpoint_path,
-                        &mut hash_file,
-                        &source_key,
-                        &identity_kind,
-                        &display_path,
-                        consumed,
-                        line_num,
-                        &current_world,
-                        len,
-                        None,
-                    );
-                    if let Err(err) = saved {
-                        warn!("Failed to save import checkpoint: {err}");
-                    }
-                    last_saved = consumed;
-                }
                 continue;
             }
 
@@ -517,50 +510,39 @@ pub fn scan_past_logs_with_options(
                 }
             }
 
-            if consumed - last_saved >= interval {
-                let saved = write_import_checkpoint(
-                    &mut checkpoints,
-                    checkpoint_path,
-                    &mut hash_file,
-                    &source_key,
-                    &identity_kind,
-                    &display_path,
-                    consumed,
-                    line_num,
-                    &current_world,
-                    len,
-                    None,
-                );
-                if let Err(err) = saved {
-                    warn!("Failed to save import checkpoint: {err}");
-                }
-                last_saved = consumed;
-            }
         }
 
-        // Completed only when the whole file (ending on a line boundary)
-        // was consumed.
-        let completed = if consumed == len { Some(len) } else { None };
-        let saved = write_import_checkpoint(
-            &mut checkpoints,
-            checkpoint_path,
-            &mut hash_file,
-            &source_key,
-            &identity_kind,
-            &display_path,
-            consumed,
-            line_num,
-            &current_world,
-            len,
-            completed,
-        );
-        if let Err(err) = saved {
-            warn!("Failed to save import checkpoint: {err}");
+        if options.checkpoint_path.is_some() {
+            // Only full lines have been consumed. A trailing incomplete line
+            // will still be scanned on the next successful import.
+            let completed = (consumed == len).then_some(len);
+            match stage_import_checkpoint(
+                &mut checkpoints,
+                &mut hash_file,
+                &source_key,
+                &identity_kind,
+                &display_path,
+                consumed,
+                line_num,
+                &current_world,
+                len,
+                completed,
+            ) {
+                Ok(()) => checkpoints_changed = true,
+                Err(err) => warn!("Failed to prepare import checkpoint: {err}"),
+            }
         }
     }
 
     results.reverse();
-    Ok(results)
+    Ok(ImportScan {
+        candidates: results,
+        checkpoints: options
+            .checkpoint_path
+            .clone()
+            .filter(|_| checkpoints_changed)
+            .map(|path| (path, checkpoints)),
+    })
 }
 
 /// Merges imported past-log candidates into `existing` without duplicating
@@ -706,7 +688,8 @@ mod tests {
             &log_dir,
             &ImportScanOptions::new(&allowed, 15),
         )
-        .unwrap();
+        .unwrap()
+        .candidates;
         assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].url, "https://www.youtube.com/live/-xdrmJNqlWU");
         assert_eq!(candidates[0].playback_status, "playing");
@@ -885,8 +868,8 @@ mod tests {
         .unwrap();
         let allowed = vec!["youtube.com".to_string(), "youtu.be".to_string()];
         let options = ImportScanOptions::new(&allowed, 0);
-        let first = scan_past_logs_with_options(&log_dir, &options).unwrap();
-        let second = scan_past_logs_with_options(&log_dir, &options).unwrap();
+        let first = scan_past_logs_with_options(&log_dir, &options).unwrap().candidates;
+        let second = scan_past_logs_with_options(&log_dir, &options).unwrap().candidates;
         assert_eq!(first.len(), 2);
         // Scanning the same bytes again yields identical content ids.
         for (a, b) in first.iter().zip(second.iter()) {
@@ -1030,22 +1013,28 @@ mod tests {
 
         let allowed = vec!["youtube.com".to_string(), "youtu.be".to_string()];
         let options = ImportScanOptions::new(&allowed, 15)
-            .with_checkpoints(checkpoint_path.clone())
-            .with_interval_bytes(1);
-        let candidates = scan_past_logs_with_options(&log_dir, &options).unwrap();
+            .with_checkpoints(checkpoint_path.clone());
+        let scan = scan_past_logs_with_options(&log_dir, &options).unwrap();
+        let candidates = scan.candidates;
         // Only the URL after the checkpoint is scanned again.
         assert_eq!(candidates.len(), 1, "{candidates:?}");
         assert_eq!(candidates[0].url, "https://youtu.be/second2");
         assert_eq!(candidates[0].line_number, 6);
         assert_eq!(candidates[0].world_name.as_deref(), Some("次の部屋"));
 
-        // The completed scan is recorded, so a further import skips the file.
+        // The scan itself must not overwrite previously committed progress.
+        let previous = ImportCheckpointStore::load(&checkpoint_path);
+        assert_eq!(previous.get(&identity.key()).unwrap().completed_size, None);
+        let (path, checkpoints) = scan.checkpoints.unwrap();
+        checkpoints.save(&path).unwrap();
+
+        // Once committed, a further import skips the file.
         let saved = ImportCheckpointStore::load(&checkpoint_path);
         assert_eq!(
             saved.get(&identity.key()).unwrap().completed_size,
             Some(content.len() as u64)
         );
-        let again = scan_past_logs_with_options(&log_dir, &options).unwrap();
+        let again = scan_past_logs_with_options(&log_dir, &options).unwrap().candidates;
         assert!(again.is_empty(), "{again:?}");
 
         let _ = fs::remove_dir_all(&dir);
@@ -1069,16 +1058,18 @@ mod tests {
         let checkpoint_path = dir.join("import_checkpoints.json");
         let allowed = vec!["youtube.com".to_string(), "youtu.be".to_string()];
         let options = ImportScanOptions::new(&allowed, 0)
-            .with_checkpoints(checkpoint_path.clone())
-            .with_interval_bytes(1);
+            .with_checkpoints(checkpoint_path.clone());
 
         let first = scan_past_logs_with_options(&log_dir, &options).unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].playback_status, "playing");
+        assert_eq!(first.candidates.len(), 1);
+        assert_eq!(first.candidates[0].playback_status, "playing");
+        assert!(!checkpoint_path.is_file());
+        let (path, checkpoints) = first.checkpoints.unwrap();
+        checkpoints.save(&path).unwrap();
         assert!(checkpoint_path.is_file());
 
         // Second import: the unchanged file is skipped entirely.
-        let second = scan_past_logs_with_options(&log_dir, &options).unwrap();
+        let second = scan_past_logs_with_options(&log_dir, &options).unwrap().candidates;
         assert!(second.is_empty(), "{second:?}");
 
         // A line appended later is picked up from the checkpoint.
@@ -1090,7 +1081,7 @@ mod tests {
         .unwrap();
         drop(f);
 
-        let third = scan_past_logs_with_options(&log_dir, &options).unwrap();
+        let third = scan_past_logs_with_options(&log_dir, &options).unwrap().candidates;
         assert_eq!(third.len(), 1, "{third:?}");
         assert_eq!(third[0].url, "https://youtu.be/second2");
         assert_eq!(third[0].line_number, 3);
@@ -1118,7 +1109,8 @@ mod tests {
             &log_dir,
             &ImportScanOptions::new(&allowed, 15),
         )
-        .unwrap();
+        .unwrap()
+        .candidates;
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].url, "https://youtu.be/g36bSA2LGpg");
 

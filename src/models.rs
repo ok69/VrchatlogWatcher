@@ -243,6 +243,8 @@ pub struct AppState {
     /// Serializes history file writes so a newer snapshot can never be
     /// overwritten by an older one racing it.
     pub history_save_lock: Arc<Mutex<()>>,
+    /// Keeps concurrent imports from scanning the same checkpoint state.
+    pub history_import_lock: Arc<Mutex<()>>,
     /// Bounds concurrent metadata fetches (shared by single + batch enrich).
     pub metadata_semaphore: Arc<Semaphore>,
     pub history_path: Option<PathBuf>,
@@ -323,6 +325,7 @@ impl AppState {
             detailed_log_mode: Arc::new(AtomicBool::new(detailed_log_mode)),
             metadata_client: build_metadata_client(),
             history_save_lock: Arc::new(Mutex::new(())),
+            history_import_lock: Arc::new(Mutex::new(())),
             metadata_semaphore: Arc::new(Semaphore::new(4)),
             history_path: None,
             log_dir: None,
