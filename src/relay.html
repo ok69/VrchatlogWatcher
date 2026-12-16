@@ -687,6 +687,10 @@
         <button id="export-csv-btn" type="button" class="secondary-btn">CSVで保存</button>
         <button id="bulk-delete-btn" type="button" class="secondary-btn">お気に入り以外をすべて削除</button>
       </div>
+      <div class="check-row">
+        <input id="export-mask" type="checkbox" />
+        <label for="export-mask">URL・ワールド名・タイトルを伏せる（同じ値は同じ置換名）</label>
+      </div>
       <div id="export-feedback" class="meta"></div>
       <p class="meta">エクスポートは画面の絞り込み条件に従います。ローカルパスやログ行番号は含まれません。</p>
     </div>
@@ -799,6 +803,10 @@
         <div class="check-row">
           <input id="set-detailed-log" type="checkbox" />
           <label for="set-detailed-log">詳細ログモード（履歴にタイトル・サムネイルを表示）</label>
+        </div>
+        <div class="check-row">
+          <input id="set-catch-up" type="checkbox" />
+          <label for="set-catch-up">起動時に停止中のログを追いかける（履歴のみ・ブラウザは開かない）</label>
         </div>
 
         <div class="form-section">通知</div>
@@ -1109,6 +1117,7 @@
         setFieldValue("set-file-check", cfg.file_check_interval_sec);
         setFieldChecked("set-auto-mute", cfg.auto_mute_browser);
         setFieldChecked("set-detailed-log", cfg.detailed_log_mode);
+        setFieldChecked("set-catch-up", cfg.catch_up_on_startup);
         const n = cfg.notifications || {};
         setFieldChecked("set-notif-enabled", n.enabled);
         setFieldChecked("set-notif-video-changed", n.video_changed);
@@ -1139,6 +1148,7 @@
         cfg.file_check_interval_sec = Number(fieldValue("set-file-check"));
         cfg.auto_mute_browser = fieldChecked("set-auto-mute");
         cfg.detailed_log_mode = fieldChecked("set-detailed-log");
+        cfg.catch_up_on_startup = fieldChecked("set-catch-up");
         cfg.notifications = {
           enabled: fieldChecked("set-notif-enabled"),
           video_changed: fieldChecked("set-notif-video-changed"),
@@ -2165,6 +2175,9 @@
       function downloadExport(format) {
         const params = currentHistoryFilterParams();
         params.set("format", format);
+        if (document.getElementById("export-mask").checked) {
+          params.set("mask", "true");
+        }
         const a = document.createElement("a");
         a.href = "/api/history/export?" + params.toString();
         a.download = "";

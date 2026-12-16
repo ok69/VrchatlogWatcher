@@ -20,11 +20,12 @@ use crate::autostart::{self, AutostartStatus};
 use crate::config::{Config, ConfigError};
 use crate::config_service::ConfigSnapshot;
 use crate::history_export::{
-    build_export, now_export_timestamp, parse_query_date, ExportFormat,
+    build_export, now_export_timestamp, parse_query_date, ExportFormat, ExportOptions,
 };
 use crate::history_stats::{compute_history_stats, filter_history, HistoryFilter};
 use crate::history_store::{
-    merge_imported_history, save_history_file, scan_past_logs, today_ymd,
+    merge_imported_history, save_history_file, scan_past_logs_with_options, today_ymd,
+    ImportScanOptions,
     trim_history_deque,
 };
 use crate::metadata::fetch_video_metadata;
@@ -691,6 +692,9 @@ async fn allow_rejected_domain_handler(
                 url: event.url.clone(),
                 source_file: "rejected-domains".to_string(),
                 line_number: 0,
+                log_timestamp: None,
+                event_id: None,
+                catch_up: false,
             };
             if tx
                 .send(RelayEvent::UrlDetected {
@@ -921,7 +925,14 @@ async fn export_history_handler(
             .cloned()
             .collect()
     };
-    let doc = build_export(&entries, format, &now_export_timestamp());
+    let doc = build_export(
+        &entries,
+        format,
+        &now_export_timestamp(),
+        ExportOptions {
+            mask: query.mask.unwrap_or(false),
+        },
+    );
     info!(
         "Exported {} history entries as {} ({})",
         entries.len(),
@@ -962,6 +973,9 @@ struct ExportQuery {
     status: Option<String>,
     from: Option<String>,
     to: Option<String>,
+    /// `mask=true` replaces URLs, world names, and titles with stable
+    /// tokens. Off by default.
+    mask: Option<bool>,
 }
 
 impl ExportQuery {
@@ -990,11 +1004,24 @@ async fn import_history_handler(
 
     let allowed = state.allowed_domains.read().await.clone();
     let cooldown = state.cooldown_sec.load(Ordering::SeqCst);
+    // Sparse checkpoints let a re-import resume where the last one stopped
+    // instead of scanning every log from the beginning again.
+    let checkpoint_path = state.import_checkpoint_path.clone();
+    let cursor_path = state.log_cursor_path.clone();
 
-    let candidates = tokio::task::spawn_blocking(move || scan_past_logs(&log_dir, &allowed, cooldown))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let candidates = tokio::task::spawn_blocking(move || {
+        let mut scan_options = ImportScanOptions::new(&allowed, cooldown);
+        if let Some(path) = checkpoint_path {
+            scan_options = scan_options.with_checkpoints(path);
+        }
+        if let Some(path) = cursor_path {
+            scan_options = scan_options.with_cursors(path);
+        }
+        scan_past_logs_with_options(&log_dir, &scan_options)
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     let (added, enrich_targets, snapshot, total) = {
         let mut guard = state.history.write().await;
@@ -1119,9 +1146,21 @@ pub async fn enrich_history_metadata(state: AppState, entry_id: u64, url: String
 
 /// Inserts a new history entry at the front of `state.history` (bounded to
 /// `MAX_HISTORY_ENTRIES`, favorites kept preferentially, §9.1).
-pub async fn push_history_entry(state: &AppState, entry: HistoryEntry) {
+pub async fn push_history_entry(state: &AppState, mut entry: HistoryEntry) {
+    // Every stored entry carries a content id, so a replayed line (resume
+    // catch-up, a second import, a restart) cannot create a duplicate.
+    entry.ensure_event_id();
     {
         let mut guard = state.history.write().await;
+        if !entry.event_id.is_empty()
+            && guard.iter().any(|e| e.event_id == entry.event_id)
+        {
+            debug!(
+                "Ignoring duplicate history entry {} ({}:{})",
+                entry.event_id, entry.source_file, entry.line_number
+            );
+            return;
+        }
         guard.push_front(entry.clone());
         trim_history_deque(&mut guard);
     }
@@ -1313,6 +1352,9 @@ mod tests {
             url: "https://www.youtube.com/watch?v=initial".to_string(),
             source_file: "output_log_1.txt".to_string(),
             line_number: 10,
+            log_timestamp: None,
+            event_id: None,
+            catch_up: false,
         };
         *state.latest_event.write().await = Some(first_event.clone());
 
@@ -1366,6 +1408,9 @@ mod tests {
             url: "https://youtu.be/next".to_string(),
             source_file: "output_log_1.txt".to_string(),
             line_number: 42,
+            log_timestamp: None,
+            event_id: None,
+            catch_up: false,
         };
         state.tx.send(second_event.clone()).unwrap();
 
@@ -2426,6 +2471,26 @@ mod tests {
             .collect();
         assert_eq!(csv_lines.len(), 2); // header + the one favorite
         assert!(csv_lines[1].contains("youtube:aaa111") || csv_lines[1].contains("https://youtu.be/aaa111"));
+
+        // Masked export (opt-in): no raw URL, world, or title leaks, and
+        // the same value always maps to the same token.
+        let masked_resp = client
+            .get(format!("http://{addr}/api/history/export?format=json&mask=true"))
+            .send()
+            .await
+            .unwrap();
+        let masked_text = masked_resp.text().await.unwrap();
+        assert!(!masked_text.contains("youtu.be"));
+        assert!(!masked_text.contains("nicovideo.jp"));
+        assert!(!masked_text.contains("World A"));
+        assert!(!masked_text.contains("Video A"));
+        let masked_doc: serde_json::Value = serde_json::from_str(&masked_text).unwrap();
+        assert_eq!(masked_doc["masked"], true);
+        assert_eq!(masked_doc["count"], 3);
+        let masked_entries = masked_doc["entries"].as_array().unwrap();
+        assert!(masked_entries
+            .iter()
+            .all(|e| e["original_url"].as_str().unwrap_or("").starts_with("url-")));
 
         // Unknown format is a 400.
         let resp = client

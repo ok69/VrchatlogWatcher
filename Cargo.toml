@@ -27,6 +27,7 @@ windows = { version = "0.58", features = [
   "Win32_Media_Audio",
   "Win32_Security",
   "Win32_Storage_EnhancedStorage",
+  "Win32_Storage_FileSystem",
   "Win32_System_Com",
   "Win32_System_Console",
   "Win32_System_LibraryLoader",
@@ -40,3 +41,7 @@ windows = { version = "0.58", features = [
   "Data_Xml_Dom",
   "UI_Notifications",
 ] }
+
+[target.'cfg(unix)'.dependencies]
+# Local wall-clock time (`localtime_r`) for log-event age checks.
+libc = "0.2"

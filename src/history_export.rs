@@ -5,7 +5,13 @@
 //! - JSON is the master copy: schema version, export time, count, entries.
 //! - CSV is UTF-8 with a BOM, RFC 4180 quoting.
 //! - Neither format includes the local log path or log line numbers.
+//! - Masking is opt-in ([`ExportOptions::mask`], default off). When on, URLs,
+//!   world names, and titles are replaced by stable tokens (`url-1`,
+//!   `world-2`, ...): the same value always gets the same token, so the
+//!   document stays readable without revealing the original strings. The
+//!   default export is byte-for-byte what it was before masking existed.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -46,6 +52,20 @@ impl ExportFormat {
     }
 }
 
+/// Options for one export. `Default` is the unmasked export.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExportOptions {
+    /// Replace URLs, world names, and titles with stable tokens.
+    pub mask: bool,
+}
+
+impl ExportOptions {
+    #[cfg(test)]
+    pub fn masked() -> Self {
+        Self { mask: true }
+    }
+}
+
 /// A ready-to-serve export document.
 #[derive(Debug, Clone)]
 pub struct ExportDocument {
@@ -72,7 +92,90 @@ struct ExportJson {
     schema_version: u32,
     exported_at: String,
     count: usize,
+    /// Present only on masked exports, so the default document is unchanged.
+    #[serde(skip_serializing_if = "is_false")]
+    masked: bool,
     entries: Vec<ExportJsonEntry>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// One export row after optional masking; both formats render from this so
+/// JSON and CSV always agree.
+struct ExportRow {
+    detected_at: String,
+    world_name: Option<String>,
+    title: Option<String>,
+    service: String,
+    canonical_url: String,
+    original_url: String,
+    playback_status: String,
+    favorite: bool,
+    content_key: String,
+}
+
+/// Assigns replacement tokens to a masked export. Values are keyed by their
+/// identity (URLs by content key, so every spelling of one video shares a
+/// token), and the first occurrence decides the number.
+#[derive(Default)]
+struct Masker {
+    urls: HashMap<String, String>,
+    worlds: HashMap<String, String>,
+    titles: HashMap<String, String>,
+}
+
+impl Masker {
+    fn token(map: &mut HashMap<String, String>, prefix: &str, key: &str) -> String {
+        let next = map.len() + 1;
+        map.entry(key.to_string())
+            .or_insert_with(|| format!("{prefix}-{next}"))
+            .clone()
+    }
+
+    fn url(&mut self, content_key: &str) -> String {
+        Self::token(&mut self.urls, "url", content_key)
+    }
+
+    fn world(&mut self, name: &str) -> String {
+        Self::token(&mut self.worlds, "world", name)
+    }
+
+    fn title(&mut self, title: &str) -> String {
+        Self::token(&mut self.titles, "title", title)
+    }
+}
+
+fn export_rows(entries: &[HistoryEntry], mask: bool) -> Vec<ExportRow> {
+    let mut masker = Masker::default();
+    entries
+        .iter()
+        .map(|e| {
+            let mut row = ExportRow {
+                detected_at: e.detected_at.clone(),
+                world_name: e.world_name.clone(),
+                title: e.metadata.title.clone(),
+                service: e.service.clone(),
+                canonical_url: e.metadata_url().to_string(),
+                original_url: e.url.clone(),
+                playback_status: e.playback_status.clone(),
+                favorite: e.favorite,
+                content_key: e.aggregate_key().to_string(),
+            };
+            if mask {
+                // One token per video (content key), reused for the original
+                // URL, the canonical URL, and the content key itself.
+                let url_token = masker.url(&row.content_key);
+                row.original_url = url_token.clone();
+                row.canonical_url = url_token.clone();
+                row.content_key = url_token;
+                row.world_name = row.world_name.map(|w| masker.world(&w));
+                row.title = row.title.map(|t| masker.title(&t));
+            }
+            row
+        })
+        .collect()
 }
 
 /// Builds the export document for `entries` (already filtered by the
@@ -82,15 +185,17 @@ pub fn build_export(
     entries: &[HistoryEntry],
     format: ExportFormat,
     exported_at: &str,
+    options: ExportOptions,
 ) -> ExportDocument {
     let filename = format!(
         "vrchatlogwatcher-history-{}.{}",
         filename_timestamp(exported_at),
         format.extension()
     );
+    let rows = export_rows(entries, options.mask);
     let bytes = match format {
-        ExportFormat::Json => build_json(entries, exported_at),
-        ExportFormat::Csv => build_csv(entries),
+        ExportFormat::Json => build_json(&rows, exported_at, options.mask),
+        ExportFormat::Csv => build_csv(&rows),
     };
     ExportDocument {
         filename,
@@ -151,29 +256,29 @@ fn filename_timestamp(exported_at: &str) -> String {
     }
 }
 
-fn json_entries(entries: &[HistoryEntry]) -> Vec<ExportJsonEntry> {
-    entries
-        .iter()
-        .map(|e| ExportJsonEntry {
-            detected_at: e.detected_at.clone(),
-            world_name: e.world_name.clone(),
-            title: e.metadata.title.clone(),
-            service: e.service.clone(),
-            canonical_url: e.metadata_url().to_string(),
-            original_url: e.url.clone(),
-            playback_status: e.playback_status.clone(),
-            favorite: e.favorite,
-            content_key: e.aggregate_key().to_string(),
+fn json_entries(rows: &[ExportRow]) -> Vec<ExportJsonEntry> {
+    rows.iter()
+        .map(|row| ExportJsonEntry {
+            detected_at: row.detected_at.clone(),
+            world_name: row.world_name.clone(),
+            title: row.title.clone(),
+            service: row.service.clone(),
+            canonical_url: row.canonical_url.clone(),
+            original_url: row.original_url.clone(),
+            playback_status: row.playback_status.clone(),
+            favorite: row.favorite,
+            content_key: row.content_key.clone(),
         })
         .collect()
 }
 
-fn build_json(entries: &[HistoryEntry], exported_at: &str) -> Vec<u8> {
+fn build_json(rows: &[ExportRow], exported_at: &str, masked: bool) -> Vec<u8> {
     let doc = ExportJson {
         schema_version: EXPORT_SCHEMA_VERSION,
         exported_at: exported_at.to_string(),
-        count: entries.len(),
-        entries: json_entries(entries),
+        count: rows.len(),
+        masked,
+        entries: json_entries(rows),
     };
     let mut text = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string());
     text.push('\n');
@@ -184,24 +289,24 @@ fn build_json(entries: &[HistoryEntry], exported_at: &str) -> Vec<u8> {
 pub const CSV_HEADER: &str =
     "detected_at,world_name,title,service,canonical_url,original_url,playback_status,favorite";
 
-fn build_csv(entries: &[HistoryEntry]) -> Vec<u8> {
+fn build_csv(rows: &[ExportRow]) -> Vec<u8> {
     let mut out = String::new();
     // UTF-8 BOM so spreadsheet apps detect the encoding.
     out.push('\u{feff}');
     out.push_str(CSV_HEADER);
     out.push_str("\r\n");
-    for e in entries {
-        let row = [
-            e.detected_at.clone(),
-            e.world_name.clone().unwrap_or_default(),
-            e.metadata.title.clone().unwrap_or_default(),
-            e.service.clone(),
-            e.metadata_url().to_string(),
-            e.url.clone(),
-            e.playback_status.clone(),
-            if e.favorite { "true".into() } else { "false".into() },
+    for row in rows {
+        let values = [
+            row.detected_at.clone(),
+            row.world_name.clone().unwrap_or_default(),
+            row.title.clone().unwrap_or_default(),
+            row.service.clone(),
+            row.canonical_url.clone(),
+            row.original_url.clone(),
+            row.playback_status.clone(),
+            if row.favorite { "true".into() } else { "false".into() },
         ];
-        let escaped: Vec<String> = row.iter().map(|f| csv_escape(f)).collect();
+        let escaped: Vec<String> = values.iter().map(|f| csv_escape(f)).collect();
         out.push_str(&escaped.join(","));
         out.push_str("\r\n");
     }
@@ -272,7 +377,12 @@ mod tests {
             entry(1, "https://youtu.be/aaa111", "First, Video", true),
             entry(2, "https://youtu.be/bbb222", "Second \"Video\"", false),
         ];
-        let doc = build_export(&entries, ExportFormat::Json, "2026-12-15T01:23:45Z");
+        let doc = build_export(
+            &entries,
+            ExportFormat::Json,
+            "2026-12-15T01:23:45Z",
+            ExportOptions::default(),
+        );
         assert_eq!(doc.filename, "vrchatlogwatcher-history-20261215-012345.json");
         assert_eq!(doc.content_type, "application/json; charset=utf-8");
         let parsed: serde_json::Value =
@@ -305,7 +415,12 @@ mod tests {
             entry(1, "https://youtu.be/aaa111", "タイトル,「引用\"と改行\nあり」", true),
             entry(2, "https://youtu.be/bbb222", "plain", false),
         ];
-        let doc = build_export(&entries, ExportFormat::Csv, "2026-12-15T01:23:45Z");
+        let doc = build_export(
+            &entries,
+            ExportFormat::Csv,
+            "2026-12-15T01:23:45Z",
+            ExportOptions::default(),
+        );
         assert_eq!(doc.filename, "vrchatlogwatcher-history-20261215-012345.csv");
         assert_eq!(doc.content_type, "text/csv; charset=utf-8");
         let text = String::from_utf8(doc.bytes).unwrap();
@@ -344,13 +459,106 @@ mod tests {
 
     #[test]
     fn empty_export_still_has_header_and_zero_count() {
-        let doc = build_export(&[], ExportFormat::Json, "2026-12-15T01:23:45Z");
+        let doc = build_export(
+            &[],
+            ExportFormat::Json,
+            "2026-12-15T01:23:45Z",
+            ExportOptions::default(),
+        );
         let parsed: serde_json::Value = serde_json::from_slice(&doc.bytes).unwrap();
         assert_eq!(parsed["count"], 0);
         assert_eq!(parsed["entries"].as_array().unwrap().len(), 0);
 
-        let doc = build_export(&[], ExportFormat::Csv, "2026-12-15T01:23:45Z");
+        let doc = build_export(
+            &[],
+            ExportFormat::Csv,
+            "2026-12-15T01:23:45Z",
+            ExportOptions::default(),
+        );
         let text = String::from_utf8(doc.bytes).unwrap();
         assert_eq!(text, format!("\u{feff}{CSV_HEADER}\r\n"));
+    }
+
+    #[test]
+    fn masked_export_replaces_urls_worlds_titles_with_stable_tokens() {
+        let mut entries = vec![
+            entry(1, "https://youtu.be/aaa111", "Secret Title A", true),
+            entry(2, "https://youtu.be/bbb222", "Secret Title B", false),
+            // Same video, different spelling: the same URL token.
+            entry(3, "https://www.youtube.com/watch?v=aaa111", "Secret Title A", false),
+        ];
+        entries[0].world_name = Some("Private World".to_string());
+        entries[1].world_name = Some("Private World".to_string());
+
+        let doc = build_export(
+            &entries,
+            ExportFormat::Json,
+            "2026-12-15T01:23:45Z",
+            ExportOptions::masked(),
+        );
+        let text = String::from_utf8(doc.bytes.clone()).unwrap();
+        // No original URL, world, or title survives.
+        for secret in [
+            "youtu.be",
+            "youtube.com",
+            "aaa111",
+            "bbb222",
+            "Secret Title A",
+            "Secret Title B",
+            "Private World",
+        ] {
+            assert!(!text.contains(secret), "'{secret}' leaked: {text}");
+        }
+
+        let parsed: serde_json::Value = serde_json::from_slice(&doc.bytes).unwrap();
+        assert_eq!(parsed["masked"], true);
+        assert_eq!(parsed["count"], 3);
+        let e = parsed["entries"].as_array().unwrap();
+        // Same video (including a different URL spelling) -> same token.
+        assert_eq!(e[0]["original_url"], "url-1");
+        assert_eq!(e[0]["canonical_url"], "url-1");
+        assert_eq!(e[0]["content_key"], "url-1");
+        assert_eq!(e[2]["original_url"], "url-1");
+        assert_eq!(e[1]["original_url"], "url-2");
+        // Same world/title text -> same token, different text -> new token.
+        assert_eq!(e[0]["world_name"], "world-1");
+        assert_eq!(e[1]["world_name"], "world-1");
+        assert_eq!(e[0]["title"], "title-1");
+        assert_eq!(e[2]["title"], "title-1");
+        assert_eq!(e[1]["title"], "title-2");
+        // Non-identifying fields are kept.
+        assert_eq!(e[0]["service"], "youtube");
+        assert_eq!(e[0]["detected_at"], "2026/12/15 10:00:00");
+        assert_eq!(e[0]["favorite"], true);
+
+        // CSV is masked the same way.
+        let csv = build_export(
+            &entries,
+            ExportFormat::Csv,
+            "2026-12-15T01:23:45Z",
+            ExportOptions::masked(),
+        );
+        let csv_text = String::from_utf8(csv.bytes).unwrap();
+        assert!(csv_text.contains("url-1"));
+        assert!(!csv_text.contains("aaa111"));
+        assert!(!csv_text.contains("Secret Title"));
+        assert!(!csv_text.contains("Private World"));
+
+        // The default export is unchanged: raw values, no `masked` field.
+        let plain = build_export(
+            &entries,
+            ExportFormat::Json,
+            "2026-12-15T01:23:45Z",
+            ExportOptions::default(),
+        );
+        let plain_text = String::from_utf8(plain.bytes.clone()).unwrap();
+        assert!(plain_text.contains("https://youtu.be/aaa111"));
+        let plain_json: serde_json::Value = serde_json::from_slice(&plain.bytes).unwrap();
+        assert!(plain_json.get("masked").is_none());
+        // Local paths and line numbers stay out of both variants.
+        assert!(!plain_text.contains("output_log_1.txt"));
+        assert!(!plain_text.contains("line_number"));
+        assert!(!text.contains("output_log_1.txt"));
+        assert!(!text.contains("line_number"));
     }
 }

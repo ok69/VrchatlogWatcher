@@ -6,9 +6,14 @@ mod cdp;
 mod config;
 mod config_service;
 mod config_watcher;
+mod event_id;
+mod file_identity;
 mod history_export;
 mod history_stats;
 mod history_store;
+mod import_checkpoint;
+mod json_store;
+mod log_cursor;
 mod log_watcher;
 mod metadata;
 mod models;
@@ -17,6 +22,7 @@ mod platform;
 mod rejected_events;
 mod security;
 mod server;
+mod time_utils;
 mod tray;
 mod update_checker;
 mod url_filter;
@@ -38,9 +44,12 @@ use crate::cdp::CdpController;
 use crate::config::{default_config_path, Config, TabControlMode};
 use crate::config_service::ConfigService;
 use crate::history_store::{
-    default_history_path, extract_entering_room, load_history_file, trim_history,
+    default_history_path, extract_entering_room, load_history_file, parse_vrchat_timestamp,
+    trim_history,
 };
-use crate::log_watcher::{LogLine, LogWatcher};
+use crate::import_checkpoint::default_import_checkpoint_path;
+use crate::log_cursor::{default_cursor_path, CursorStore};
+use crate::log_watcher::{LogEvent, LogWatcher, CATCH_UP_MAX_AGE_SECS};
 use crate::metadata::quick_metadata_hint;
 use crate::models::{
     AppState, HistoryEntry, PlaybackStatusMessage, RelayEvent, RelayUiMessage,
@@ -52,6 +61,7 @@ use crate::rejected_events::{
     RejectedEventStore,
 };
 use crate::server::{enrich_history_metadata, persist_history, persist_rejected, push_history_entry};
+use crate::time_utils::now_local_naive_secs;
 use crate::tray::{TrayCommand, TrayStatus};
 use crate::url_filter::{
     detect_playback_outcome, validate_url, PlaybackOutcome, RejectReason, UrlDebouncer,
@@ -178,15 +188,19 @@ async fn run(notifications_available: bool) {
     };
 
     let history_path = default_history_path(&config_path);
+    // Resume cursors (per log source) live next to the other state files.
+    let cursor_path = default_cursor_path(&config_path);
 
     info!(
-        "Starting vrchat-url-relay (mode={:?}, log_dir={}, history_file={}, cooldown={}s, auto_mute_browser={}, detailed_log_mode={})",
+        "Starting vrchat-url-relay (mode={:?}, log_dir={}, history_file={}, cursor_file={}, cooldown={}s, auto_mute_browser={}, detailed_log_mode={}, catch_up_on_startup={})",
         mode,
         log_dir.display(),
         history_path.display(),
+        cursor_path.display(),
         config.cooldown_sec,
         config.auto_mute_browser,
-        config.detailed_log_mode
+        config.detailed_log_mode,
+        config.catch_up_on_startup
     );
 
     let mut state = AppState::with_detailed_mode(64, config.detailed_log_mode);
@@ -211,6 +225,8 @@ async fn run(notifications_available: bool) {
     state.rejected_domains_path = Some(rejected_domains_path);
     state.sync_rejected_pending_count().await;
     state.app_state_path = Some(default_app_state_path(&config_path));
+    state.import_checkpoint_path = Some(default_import_checkpoint_path(&config_path));
+    state.log_cursor_path = Some(cursor_path.clone());
 
     match load_history_file(&history_path) {
         Ok(mut loaded) => {
@@ -384,6 +400,7 @@ async fn run(notifications_available: bool) {
     let watcher_handle = tokio::task::spawn_blocking(move || {
         run_log_watcher_loop(
             log_dir,
+            Some(cursor_path),
             watcher_config_service,
             watcher_monitoring,
             event_tx,
@@ -661,14 +678,19 @@ fn apply_watcher_config(
         *file_check_interval =
             Duration::from_secs(new_config.file_check_interval_sec.max(1));
     }
+    if new_config.catch_up_on_startup != current.catch_up_on_startup {
+        watcher.set_catch_up_enabled(new_config.catch_up_on_startup);
+    }
     if let Some(new_dir) = new_config.resolve_log_dir() {
         if new_dir != *current_log_dir {
             info!(
-                "log_dir changed ({} -> {}); recreating log watcher",
+                "log_dir changed ({} -> {}); re-opening the log watcher",
                 current_log_dir.display(),
                 new_dir.display()
             );
-            *watcher = LogWatcher::new(new_dir.clone());
+            // Keep the cursor table: switching directories must not lose
+            // the committed offsets of already-watched sources.
+            watcher.set_log_dir(new_dir.clone());
             watcher.initialize();
             *current_log_dir = new_dir;
         }
@@ -678,6 +700,7 @@ fn apply_watcher_config(
 
 fn run_log_watcher_loop(
     initial_log_dir: PathBuf,
+    cursor_path: Option<PathBuf>,
     config_service: ConfigService,
     monitoring_active: Arc<std::sync::atomic::AtomicBool>,
     event_tx: mpsc::Sender<RelayEvent>,
@@ -690,7 +713,18 @@ fn run_log_watcher_loop(
     let mut poll_interval = Duration::from_millis(config.poll_interval_ms.max(10));
     let mut file_check_interval = Duration::from_secs(config.file_check_interval_sec.max(1));
 
-    let mut watcher = LogWatcher::new(initial_log_dir);
+    // Resume from the committed offsets of the previous run instead of
+    // seeking to the end of the newest log (catch-up at startup).
+    let cursors = match cursor_path.as_deref() {
+        Some(path) => CursorStore::load(path),
+        None => CursorStore::default(),
+    };
+    let mut watcher = LogWatcher::with_cursor_store(
+        initial_log_dir,
+        cursors,
+        cursor_path,
+        config.catch_up_on_startup,
+    );
     watcher.initialize();
     #[cfg(test)]
     if let Some(ready) = ready {
@@ -737,7 +771,7 @@ fn run_log_watcher_loop(
         if last_file_check.elapsed() >= file_check_interval {
             let drained = watcher.check_for_newer_file();
             if !paused {
-                process_lines(
+                process_events(
                     drained,
                     &extractor,
                     &config.allowed_domains,
@@ -749,10 +783,12 @@ fn run_log_watcher_loop(
             last_file_check = Instant::now();
         }
 
-        let lines = watcher.poll_lines();
+        // Events are also polled while paused: offsets keep advancing and
+        // pending tails are confirmed, so a resume sees only fresh lines.
+        let events = watcher.poll_events();
         if !paused {
-            process_lines(
-                lines,
+            process_events(
+                events,
                 &extractor,
                 &config.allowed_domains,
                 &mut debouncer,
@@ -765,109 +801,164 @@ fn run_log_watcher_loop(
     }
 }
 
-fn process_lines(
-    lines: Vec<LogLine>,
+/// Handles confirmed log events. Events are the unit of log semantics: a
+/// header plus its continuation lines, so a URL, a world change, and a
+/// playback outcome that belong together stay together.
+fn process_events(
+    events: Vec<LogEvent>,
     extractor: &UrlExtractor,
     allowed_domains: &[String],
     debouncer: &mut UrlDebouncer,
     current_world: &mut Option<String>,
     event_tx: &mpsc::Sender<RelayEvent>,
 ) {
-    for line in lines {
-        if let Some(room) = extract_entering_room(&line.content) {
-            *current_world = Some(room);
-        }
+    // One clock reading per batch: catch-up age checks compare the event's
+    // own log timestamp against local wall-clock time.
+    let now_naive = now_local_naive_secs();
+    'events: for event in events {
+        let header_ts = event
+            .lines
+            .first()
+            .and_then(|line| parse_vrchat_timestamp(&line.content));
 
-        if let Some(raw_url) = extractor.extract(&line.content) {
-            match validate_url(&raw_url, allowed_domains) {
-                Ok(valid_url) => {
-                    let norm = normalize_url(&valid_url);
-                    // Re-validate the canonical URL (§8): normalization
-                    // must not smuggle in a host outside the allow-list.
-                    // A same-service host alias (youtu.be ->
-                    // www.youtube.com) is trusted because the mapping is
-                    // hardcoded in the normalizer.
-                    let canonical_ok = match validate_url(&norm.canonical_url, allowed_domains)
-                    {
-                        Ok(_) => true,
-                        Err(RejectReason::DomainNotAllowed(_)) => {
-                            let canon_host = url::Url::parse(&norm.canonical_url)
-                                .ok()
-                                .and_then(|u| u.host_str().map(str::to_string));
-                            let orig_host = url::Url::parse(&valid_url)
-                                .ok()
-                                .and_then(|u| u.host_str().map(str::to_string));
-                            matches!((canon_host, orig_host), (Some(c), Some(o)) if is_same_service_host(&o, &c))
-                        }
-                        Err(_) => false,
-                    };
-                    if !canonical_ok {
-                        warn!(
-                            "Rejected URL '{raw_url}' from {}:{} (normalized form is outside allowed_domains)",
-                            line.source_file, line.line_number
-                        );
-                        continue;
-                    }
-
-                    // Cooldown is keyed by content_key (§8), so spelling
-                    // variants of the same video share one window.
-                    if !debouncer.check_and_record(&norm.content_key, Instant::now()) {
-                        debug!(
-                            "Debounced duplicate content within cooldown: {} ({}:{})",
-                            norm.content_key, line.source_file, line.line_number
-                        );
-                        continue;
-                    }
-
-                    let event = UrlDetectedEvent {
-                        url: valid_url,
-                        source_file: line.source_file,
-                        line_number: line.line_number,
-                    };
-                    if event_tx
-                        .blocking_send(RelayEvent::UrlDetected {
-                            event,
-                            world_name: current_world.clone(),
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
-                }
-                Err(reason) => {
-                    // A domain rejection is kept as a rejected-domain event
-                    // (§5.1) when it is eligible for one-click allow;
-                    // other rejections stay a log warning only.
-                    if let RejectReason::DomainNotAllowed(host) = &reason {
-                        if rejection_eligible(&raw_url).as_deref() == Some(host.as_str()) {
-                            if event_tx
-                                .blocking_send(RelayEvent::RejectedUrl {
-                                    url: raw_url.clone(),
-                                    host: host.clone(),
-                                    world_name: current_world.clone(),
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                    warn!(
-                        "Rejected URL '{raw_url}' from {}:{} ({reason})",
-                        line.source_file, line.line_number
+        // Catch-up data may go into history only. Events older than the
+        // five-minute window are not reprocessed at all (the same window
+        // used when a rejected domain is reprocessed).
+        if event.catch_up {
+            if let Some((_, ts_secs)) = header_ts {
+                if crate::time_utils::age_secs_from_naive(ts_secs, now_naive)
+                    > CATCH_UP_MAX_AGE_SECS
+                {
+                    debug!(
+                        "Skipping catch-up event older than {}s ({}:{})",
+                        CATCH_UP_MAX_AGE_SECS,
+                        event.source_file,
+                        event.first_line_number()
                     );
+                    continue;
                 }
             }
         }
 
-        if let Some(outcome) = detect_playback_outcome(&line.content) {
-            if event_tx
-                .blocking_send(RelayEvent::PlaybackOutcome(outcome))
-                .is_err()
-            {
-                break;
+        for line in &event.lines {
+            let parsed_ts = parse_vrchat_timestamp(&line.content);
+
+            if let Some(room) = extract_entering_room(&line.content) {
+                *current_world = Some(room);
+            }
+
+            if let Some(raw_url) = extractor.extract(&line.content) {
+                match validate_url(&raw_url, allowed_domains) {
+                    Ok(valid_url) => {
+                        let norm = normalize_url(&valid_url);
+                        // Re-validate the canonical URL (§8): normalization
+                        // must not smuggle in a host outside the allow-list.
+                        // A same-service host alias (youtu.be ->
+                        // www.youtube.com) is trusted because the mapping is
+                        // hardcoded in the normalizer.
+                        let canonical_ok =
+                            match validate_url(&norm.canonical_url, allowed_domains) {
+                                Ok(_) => true,
+                                Err(RejectReason::DomainNotAllowed(_)) => {
+                                    let canon_host = url::Url::parse(&norm.canonical_url)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_string));
+                                    let orig_host = url::Url::parse(&valid_url)
+                                        .ok()
+                                        .and_then(|u| u.host_str().map(str::to_string));
+                                    matches!((canon_host, orig_host), (Some(c), Some(o)) if is_same_service_host(&o, &c))
+                                }
+                                Err(_) => false,
+                            };
+                        if !canonical_ok {
+                            warn!(
+                                "Rejected URL '{raw_url}' from {}:{} (normalized form is outside allowed_domains)",
+                                line.source_file, line.line_number
+                            );
+                            continue;
+                        }
+
+                        // Cooldown is keyed by content_key (§8), so spelling
+                        // variants of the same video share one window.
+                        if !debouncer.check_and_record(&norm.content_key, Instant::now()) {
+                            debug!(
+                                "Debounced duplicate content within cooldown: {} ({}:{})",
+                                norm.content_key, line.source_file, line.line_number
+                            );
+                            continue;
+                        }
+
+                        let detected = UrlDetectedEvent {
+                            url: valid_url,
+                            source_file: line.source_file.clone(),
+                            line_number: line.line_number,
+                            log_timestamp: parsed_ts.as_ref().map(|(label, _)| label.clone()),
+                            event_id: Some(crate::event_id::content_id(
+                                event.generation,
+                                line.start_offset,
+                                line.end_offset,
+                                &line.raw_hash,
+                            )),
+                            catch_up: event.catch_up,
+                        };
+                        if event_tx
+                            .blocking_send(RelayEvent::UrlDetected {
+                                event: detected,
+                                world_name: current_world.clone(),
+                            })
+                            .is_err()
+                        {
+                            break 'events;
+                        }
+                        continue;
+                    }
+                    Err(reason) => {
+                        // A domain rejection is kept as a rejected-domain
+                        // event (§5.1) when it is eligible for one-click
+                        // allow; other rejections stay a log warning only.
+                        if event.catch_up {
+                            // Stale rejections are not worth a toast or an
+                            // entry in the rejected-domains tab.
+                            debug!(
+                                "Skipping rejected URL from catch-up data ({}:{})",
+                                line.source_file, line.line_number
+                            );
+                            continue;
+                        }
+                        if let RejectReason::DomainNotAllowed(host) = &reason {
+                            if rejection_eligible(&raw_url).as_deref() == Some(host.as_str()) {
+                                if event_tx
+                                    .blocking_send(RelayEvent::RejectedUrl {
+                                        url: raw_url.clone(),
+                                        host: host.clone(),
+                                        world_name: current_world.clone(),
+                                    })
+                                    .is_err()
+                                {
+                                    break 'events;
+                                }
+                                continue;
+                            }
+                        }
+                        warn!(
+                            "Rejected URL '{raw_url}' from {}:{} ({reason})",
+                            line.source_file, line.line_number
+                        );
+                    }
+                }
+            }
+
+            // Catch-up must never fire auto-mute or a status change.
+            if event.catch_up {
+                continue;
+            }
+            if let Some(outcome) = detect_playback_outcome(&line.content) {
+                if event_tx
+                    .blocking_send(RelayEvent::PlaybackOutcome(outcome))
+                    .is_err()
+                {
+                    break 'events;
+                }
             }
         }
     }
@@ -1008,6 +1099,35 @@ async fn run_dispatcher(
                             "Detected URL: {} [source={}:{}]",
                             event.url, event.source_file, event.line_number
                         );
+                        if event.catch_up {
+                            // Resume catch-up: the URL was written while the
+                            // tool was not watching. Record it for history
+                            // only — no browser tab, no toast, no mute.
+                            let norm = normalize_url(&event.url);
+                            let entry_id =
+                                state.next_history_id.fetch_add(1, Ordering::SeqCst);
+                            let mut entry = HistoryEntry::new(
+                                entry_id,
+                                event.url.clone(),
+                                event.source_file.clone(),
+                                event.line_number,
+                                event
+                                    .log_timestamp
+                                    .clone()
+                                    .unwrap_or_else(current_local_datetime),
+                                "unknown".to_string(),
+                                false,
+                                world_name,
+                                quick_metadata_hint(&norm.canonical_url),
+                            );
+                            entry.event_id = event.event_id.clone().unwrap_or_default();
+                            info!(
+                                "Catch-up: {} recorded in history only ({}:{})",
+                                event.url, event.source_file, event.line_number
+                            );
+                            push_history_entry(&state, entry).await;
+                            continue;
+                        }
                         // Video-changed toast (§6): off by default; the
                         // notifier itself gates on the settings, and the
                         // send is async so the dispatch never blocks.
@@ -1036,7 +1156,7 @@ async fn run_dispatcher(
                         // the canonical URL is used for metadata and
                         // history display only (§8, coordinator decision).
                         let norm = normalize_url(&event.url);
-                        let entry = HistoryEntry::new(
+                        let mut entry = HistoryEntry::new(
                             entry_id,
                             event.url.clone(),
                             event.source_file.clone(),
@@ -1047,6 +1167,7 @@ async fn run_dispatcher(
                             world_name,
                             quick_metadata_hint(&norm.canonical_url),
                         );
+                        entry.event_id = event.event_id.clone().unwrap_or_default();
                         // Metadata is fetched for the canonical URL so the
                         // same video always gets the same result (§8).
                         // Computed before `entry` is moved into history.
@@ -1335,7 +1456,13 @@ mod tests {
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             run_log_watcher_loop(
-                log_dir, service, monitoring, event_tx, shutdown_rx, Some(ready_tx),
+                log_dir,
+                None,
+                service,
+                monitoring,
+                event_tx,
+                shutdown_rx,
+                Some(ready_tx),
             );
         });
         // Wait until the initial seek to EOF has finished before appending a live URL.
@@ -1459,6 +1586,49 @@ mod tests {
             RelayEvent::UrlDetected { event, .. } => {
                 assert!(event.url.contains("watch?v=newdir"));
             }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        let _ = shutdown_tx.send(true);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn continuation_line_failure_is_attributed_to_its_event() {
+        let dir = temp_dir("multiline_outcome");
+        let log_dir = dir.join("logs");
+        fs::create_dir_all(&log_dir).unwrap();
+        let log_path = log_dir.join("output_log_2026-12-15_20-00-00.txt");
+        fs::write(&log_path, "boot line\n").unwrap();
+
+        let service = ConfigService::from_config(test_config(&log_dir));
+        let monitoring = Arc::new(AtomicBool::new(true));
+        let (mut event_rx, shutdown_tx, handle) =
+            start_watcher(log_dir.clone(), service, monitoring);
+
+        // A multi-line event: the failure marker is on a continuation line,
+        // so it must be judged only once the event is confirmed.
+        append_line(
+            &log_path,
+            "2026.12.15 20:00:01 Debug - [Behaviour] Exception caught:",
+        );
+        append_line(&log_path, "  at VRC.SDKBase.Utility.Instantiate() [0x00000]");
+        append_line(
+            &log_path,
+            "  [AVProVideo] Error: Loading failed. File not found",
+        );
+        append_line(
+            &log_path,
+            "2026.12.15 20:00:02 Debug - [Behaviour] Entering Room: Next World",
+        );
+
+        let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            RelayEvent::PlaybackOutcome(PlaybackOutcome::Failed) => {}
             other => panic!("unexpected event: {other:?}"),
         }
 
