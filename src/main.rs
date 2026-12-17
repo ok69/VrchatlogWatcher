@@ -91,7 +91,18 @@ fn parse_args() -> CliArgs {
         toast_tab: None,
         config: None,
     };
-    let mut iter = std::env::args_os().skip(1);
+    let mut iter = std::env::args_os().skip(1).peekable();
+    // Protocol launches accept exactly one tab URI and no CLI options.
+    if iter.peek().map(|a| a.as_os_str()) == Some(std::ffi::OsStr::new("--notification")) {
+        iter.next();
+        let uri = iter.next().unwrap_or_default();
+        let tab = uri.to_str().and_then(parse_toast_arg);
+        if tab.is_none() || iter.next().is_some() {
+            std::process::exit(2);
+        }
+        args.toast_tab = tab.map(str::to_owned);
+        return args;
+    }
     while let Some(arg) = iter.next() {
         if arg == "--console" {
             args.console = true;

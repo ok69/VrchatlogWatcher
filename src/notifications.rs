@@ -11,10 +11,9 @@
 //! notification crate was needed; see the Stage 2 report for the
 //! comparison conclusion.
 //!
-//! Click navigation: the toast XML carries `launch="toast:<tab>"`.
-//! Clicking launches the shortcut target (this exe) with that argument;
-//! the single-instance guard forwards it to the running process, which
-//! opens the management UI at the matching tab (`main.rs`).
+//! Windows dispatches clicks via a per-user protocol. Only the five
+//! fixed tab names are accepted. The existing single-instance path
+//! handles both running and cold launches.
 //!
 //! Toasts never block the log watcher: the send runs on a blocking
 //! thread (COM needs its own apartment), and any failure is only logged
@@ -159,14 +158,14 @@ pub fn escape_xml(value: &str) -> String {
     out
 }
 
-/// Builds the toast XML payload (`ToastGeneric`, foreground activation
+/// Builds the toast XML payload (`ToastGeneric`, protocol activation
 /// with the given `launch` argument). Used by the Windows toast sender
 /// (and by tests on Linux).
 #[allow(dead_code)]
 pub fn toast_xml(title: &str, body: &str, launch_arg: &str) -> String {
     format!(
-        "<toast launch=\"{}\" activationType=\"foreground\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
-        escape_xml(launch_arg),
+        "<toast launch=\"{}\" activationType=\"protocol\"><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        format!("vrchatlogwatcher-notify:{}", parse_toast_arg(launch_arg).expect("internal toast tab")),
         escape_xml(title),
         escape_xml(body)
     )
@@ -176,7 +175,9 @@ pub fn toast_xml(title: &str, body: &str, launch_arg: &str) -> String {
 /// click) into the management-UI tab to open. Returns `None` for
 /// anything else.
 pub fn parse_toast_arg(arg: &str) -> Option<&str> {
-    let tab = arg.strip_prefix("toast:")?;
+    let tab = arg
+        .strip_prefix("toast:")
+        .or_else(|| arg.strip_prefix("vrchatlogwatcher-notify:"))?;
     match tab {
         "playback" | "history" | "rejected" | "settings" | "info" => Some(tab),
         _ => None,
@@ -380,6 +381,41 @@ pub(crate) mod toast_windows {
         }
     }
 
+    // A shortcut with an AUMID alone does not forward foreground
+    // activation arguments to an unpackaged Win32 executable.
+    fn register_protocol(exe: &Path) -> Result<(), String> {
+        use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ};
+
+        fn write(key: &str, name: &str, value: &str) -> Result<(), String> {
+            let key = to_wide(key);
+            let name = to_wide(name);
+            let data = to_wide(value);
+            // All strings are NUL terminated and live through this synchronous call.
+            unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(key.as_ptr()),
+                    PCWSTR(name.as_ptr()),
+                    REG_SZ.0,
+                    Some(data.as_ptr().cast()),
+                    (data.len() * 2) as u32,
+                )
+                .ok()
+                .map_err(|e| e.to_string())
+            }
+        }
+
+        let key = r"Software\Classes\vrchatlogwatcher-notify";
+        let path = exe.to_str().ok_or("Invalid notification executable path")?;
+        write(
+            &format!(r"{key}\shell\open\command"),
+            "",
+            &format!(r#""{path}" --notification "%1""#),
+        )?;
+        write(key, "", "URL:VrchatlogWatcher notification")?;
+        write(key, "URL Protocol", "")
+    }
+
     pub fn ensure_toast_registration() {
         let aumid_wide = to_wide(APP_USER_MODEL_ID);
         if let Err(err) = unsafe {
@@ -397,6 +433,9 @@ pub(crate) mod toast_windows {
                 }
                 match std::env::current_exe() {
                     Ok(exe) => {
+                        if let Err(err) = register_protocol(&exe) {
+                            warn!("Could not register notification protocol: {err}");
+                        }
                         // COM for the shortcut APIs (STA here; the toast
                         // send uses MTA on its own thread).
                         let hr =
@@ -521,6 +560,9 @@ mod tests {
             NotificationKind::UpdateAvailable,
             NotificationKind::MonitoringError,
         ] {
+            let uri = format!("vrchatlogwatcher-notify:{}", kind.tab());
+            assert_eq!(parse_toast_arg(&uri), Some(kind.tab()));
+            assert!(toast_xml("", "", &kind.launch_arg()).contains(&uri));
             assert_eq!(kind.launch_arg(), format!("toast:{}", kind.tab()));
             assert_eq!(parse_toast_arg(&kind.launch_arg()), Some(kind.tab()));
         }
@@ -663,8 +705,8 @@ mod tests {
         let xml = toast_xml("A & <B>", "say \"hi\" 'yo'", "toast:rejected");
         assert!(xml.contains("<text>A &amp; &lt;B&gt;</text>"));
         assert!(xml.contains("<text>say &quot;hi&quot; &apos;yo&apos;</text>"));
-        assert!(xml.contains("launch=\"toast:rejected\""));
-        assert!(xml.contains("activationType=\"foreground\""));
+        assert!(xml.contains("launch=\"vrchatlogwatcher-notify:rejected\""));
+        assert!(xml.contains("activationType=\"protocol\""));
         assert!(xml.contains("template=\"ToastGeneric\""));
         assert!(!xml.contains("& <"));
     }
