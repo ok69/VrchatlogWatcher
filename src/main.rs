@@ -124,6 +124,21 @@ fn parse_args() -> CliArgs {
 }
 
 fn main() {
+    // Standalone maintenance must never initialize config or register again.
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new("--unregister-notifications"))
+    {
+        if std::env::args_os().len() != 2 {
+            std::process::exit(2);
+        }
+        if let Err(err) = notifications::toast_windows::unregister() {
+            eprintln!("Notification cleanup failed: {err}");
+            std::process::exit(1);
+        }
+        println!("Notification registration removed or already absent.");
+        return;
+    }
     init_logging();
     // Keep the MTA alive until Tokio has joined all blocking toast tasks.
     #[cfg(windows)]
