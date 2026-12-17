@@ -381,6 +381,9 @@ pub(crate) mod toast_windows {
         }
     }
 
+    mod registration;
+    pub use registration::unregister;
+
     // A shortcut with an AUMID alone does not forward foreground
     // activation arguments to an unpackaged Win32 executable.
     fn register_protocol(exe: &Path) -> Result<(), String> {
@@ -405,14 +408,14 @@ pub(crate) mod toast_windows {
             }
         }
 
-        let key = r"Software\Classes\vrchatlogwatcher-notify";
+        let key = registration::ROOT;
         let path = exe.to_str().ok_or("Invalid notification executable path")?;
         write(
             &format!(r"{key}\shell\open\command"),
             "",
             &format!(r#""{path}" --notification "%1""#),
         )?;
-        write(key, "", "URL:VrchatlogWatcher notification")?;
+        write(key, "", registration::LABEL)?;
         write(key, "URL Protocol", "")
     }
 
@@ -433,20 +436,20 @@ pub(crate) mod toast_windows {
                 }
                 match std::env::current_exe() {
                     Ok(exe) => {
-                        if let Err(err) = register_protocol(&exe) {
-                            warn!("Could not register notification protocol: {err}");
-                        }
                         // COM for the shortcut APIs (STA here; the toast
                         // send uses MTA on its own thread).
                         let hr =
                             unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
                         let initialized = hr.is_ok();
-                        let result = create_shortcut(&exe, &lnk);
+                        let result = registration::owned(&exe, &lnk).and_then(|_| {
+                            register_protocol(&exe)?;
+                            create_shortcut(&exe, &lnk)
+                        });
                         if initialized {
                             unsafe { CoUninitialize() };
                         }
                         if let Err(err) = result {
-                            warn!("Could not create Start Menu shortcut for toasts: {err}");
+                            warn!("Could not register notifications: {err}");
                         }
                     }
                     Err(err) => warn!("Could not resolve exe path for toast shortcut: {err}"),
