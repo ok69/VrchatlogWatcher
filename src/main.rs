@@ -204,7 +204,9 @@ async fn run(notifications_available: bool) {
     // Toast registration (Windows): explicit AUMID + Start Menu shortcut
     // so toasts are delivered under the app's identity. Best effort;
     // failures only degrade toasts to log lines.
-    notifications::ensure_toast_registration();
+    if config.notifications.enabled {
+        notifications::ensure_toast_registration();
+    }
 
     let Some(log_dir) = config.resolve_log_dir() else {
         error!(
@@ -1110,6 +1112,10 @@ async fn run_dispatcher(
                 match config_result {
                     Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         let new_config = config_service.snapshot().config.clone();
+                        // Register on enable, but keep existing notification links on disable.
+                        if new_config.notifications.enabled && !live_config.notifications.enabled {
+                            notifications::ensure_toast_registration();
+                        }
                         apply_dispatcher_config(
                             &mut live_config,
                             &new_config,
