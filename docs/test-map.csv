@@ -184,3 +184,4 @@
 統合,only_a_matching_failure_can_request_navigation,R02 R05
 統合,playlist_import_matches_live_with_redirect_allowed,H04 U01
 統合,thumbnail_and_detail_preferences_persist_independently,H05 C02 U04
+結合,windows_exe_embeds_the_approved_icon_at_all_sizes,T03

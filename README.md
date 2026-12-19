@@ -37,6 +37,8 @@ Windows（リリースビルド）:
 cargo build --release
 ```
 
+Windows版のビルドにはリソースコンパイラーも必要です。MSVCではWindows SDKの `rc.exe`、GNUではMinGWの `windres.exe` と `ar.exe` を使います。
+
 生成物: `target/release/vrchat-url-relay.exe`
 
 ## 設定ファイル（`config.json`）
