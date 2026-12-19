@@ -21,6 +21,5 @@
 <path id="tofu-front" fill="#ebc992" stroke="#172c53" stroke-width="8" stroke-linejoin="round" d="M 97.754 345.523 L 300.367 386.072 L 305.690 351.980 L 79.393 307.847 Z"/>
 <path id="tofu-right" fill="#cba46e" stroke="#172c53" stroke-width="8" stroke-linejoin="round" d="M 300.367 386.072 L 326.218 251.468 L 333.730 206.667 L 305.690 351.980 Z"/>
 <path id="tofu-top" fill="#fff1cd" stroke="#172c53" stroke-width="8" stroke-linejoin="round" d="M 79.393 307.847 L 305.690 351.980 L 333.730 206.667 L 130.391 171.448 Z"/>
-<path id="play-mark" fill="#176760" stroke="#176760" stroke-width="7" stroke-linejoin="round" d="M 149.887 290.610 L 263.452 265.607 L 178.002 203.799 Z"/>
 </g>
 </svg>
