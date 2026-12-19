@@ -2626,14 +2626,17 @@ mod tests {
 
     #[tokio::test]
     async fn update_api_get_post_and_skip_flow() {
-        use crate::update_checker::mock_github_server;
+        use crate::update_checker::{mock_github_server, test_next_release_tag};
+
+        let tag = test_next_release_tag();
+        let release_path = format!("releases/tag/{tag}");
 
         let dir = temp_dir("update_api");
         let app_state_path = dir.join("app_state.json");
         let release = serde_json::json!({
-            "tag_name": "v0.2.0",
-            "name": "v0.2.0",
-            "html_url": "https://github.com/ok69/VrchatlogWatcher/releases/tag/v0.2.0",
+            "tag_name": tag.as_str(),
+            "name": tag.as_str(),
+            "html_url": format!("https://github.com/ok69/VrchatlogWatcher/{release_path}"),
             "prerelease": false,
             "draft": false,
             "published_at": "2026-12-20T10:00:00Z"
@@ -2680,11 +2683,11 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(checked["latest_version"], "v0.2.0");
+        assert_eq!(checked["latest_version"], tag.as_str());
         assert!(checked["latest_url"]
             .as_str()
             .unwrap()
-            .contains("releases/tag/v0.2.0"));
+            .contains(release_path.as_str()));
         assert_eq!(checked["latest_prerelease"], false);
         assert_eq!(checked["update_available"], true);
         assert!(checked["last_checked_at"].as_str().is_some());
@@ -2698,7 +2701,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(after["latest_version"], "v0.2.0");
+        assert_eq!(after["latest_version"], tag.as_str());
         assert_eq!(after["update_available"], true);
 
         // Skip via PUT /api/config (the UI's skip path): the next GET
@@ -2712,7 +2715,7 @@ mod tests {
             .await
             .unwrap();
         let mut payload = cfg["config"].clone();
-        payload["updates"]["skipped_version"] = serde_json::json!("v0.2.0");
+        payload["updates"]["skipped_version"] = serde_json::json!(tag.as_str());
         payload["generation"] = cfg["generation"].clone();
         let saved: serde_json::Value = client
             .put(format!("http://{addr}/api/config"))
@@ -2724,7 +2727,7 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(saved["config"]["updates"]["skipped_version"], "v0.2.0");
+        assert_eq!(saved["config"]["updates"]["skipped_version"], tag.as_str());
 
         let skipped: serde_json::Value = client
             .get(format!("http://{addr}/api/update"))
@@ -2734,9 +2737,9 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(skipped["latest_version"], "v0.2.0");
+        assert_eq!(skipped["latest_version"], tag.as_str());
         assert_eq!(skipped["update_available"], false);
-        assert_eq!(skipped["skipped_version"], "v0.2.0");
+        assert_eq!(skipped["skipped_version"], tag.as_str());
 
         mock_task.abort();
         server_task.abort();

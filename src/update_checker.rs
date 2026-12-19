@@ -571,6 +571,13 @@ async fn sleep_or_shutdown(state: &AppState, duration: Duration) -> bool {
     }
 
 #[cfg(test)]
+pub(crate) fn test_next_release_tag() -> String {
+    // A test release must stay newer when Cargo.toml is bumped.
+    let current = semver::Version::parse(CURRENT_VERSION).expect("valid package version");
+    format!("v{}.{}.{}", current.major, current.minor, current.patch + 1)
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -703,8 +710,10 @@ mod tests {
 
     #[test]
     fn status_refresh_computes_availability() {
+        let tag = test_next_release_tag();
+        let unprefixed = tag.trim_start_matches('v');
         let mut status = UpdateStatus {
-            latest_version: Some("v0.2.0".to_string()),
+            latest_version: Some(tag.clone()),
             ..UpdateStatus::default()
         };
         status.refresh_availability(&None, &None);
@@ -712,7 +721,7 @@ mod tests {
         assert_eq!(status.skipped_version, None);
 
         // Same version is not an update; older is not either.
-        status.latest_version = Some("v0.1.0".to_string());
+        status.latest_version = Some(format!("v{CURRENT_VERSION}"));
         status.refresh_availability(&None, &None);
         assert!(!status.update_available);
         status.latest_version = Some("v0.0.9".to_string());
@@ -720,13 +729,13 @@ mod tests {
         assert!(!status.update_available);
 
         // Skipped version is not available, in either store.
-        status.latest_version = Some("v0.2.0".to_string());
-        status.refresh_availability(&Some("0.2.0".to_string()), &None);
+        status.latest_version = Some(tag.clone());
+        status.refresh_availability(&Some(unprefixed.to_string()), &None);
         assert!(!status.update_available);
-        assert_eq!(status.skipped_version, Some("0.2.0".to_string()));
-        status.refresh_availability(&None, &Some("v0.2.0".to_string()));
+        assert_eq!(status.skipped_version, Some(unprefixed.to_string()));
+        status.refresh_availability(&None, &Some(tag.clone()));
         assert!(!status.update_available);
-        assert_eq!(status.skipped_version, Some("v0.2.0".to_string()));
+        assert_eq!(status.skipped_version, Some(tag.clone()));
 
         // No latest version known: nothing available.
         status.latest_version = None;
@@ -755,7 +764,7 @@ mod tests {
         assert!(!release.prerelease);
         assert!(!release.draft);
         assert_eq!(release.published_at.as_deref(), Some("2026-12-20T10:00:00Z"));
-        assert!(is_newer_version(CURRENT_VERSION, &release.tag_name));
+        assert!(is_newer_version("0.1.0", &release.tag_name));
     }
 
     #[test]
@@ -914,17 +923,18 @@ mod tests {
 
     #[tokio::test]
     async fn run_update_check_records_state_and_notifies_once_per_version() {
+        let tag = test_next_release_tag();
         let dir = temp_dir("check_once");
         let app_state_path = dir.join("app_state.json");
         let (addr, _seen, task) =
-            mock_github_server(200, release_body("v0.2.0", false, false)).await;
+            mock_github_server(200, release_body(&tag, false, false)).await;
         let state = check_state(format!("http://{addr}"), app_state_path.clone());
 
         // Automatic check: new version found, toast recorded as notified.
         let status = run_update_check(&state, false).await;
         assert!(status.update_available);
-        assert_eq!(status.latest_version.as_deref(), Some("v0.2.0"));
-        assert!(status.latest_url.as_deref().unwrap().contains("v0.2.0"));
+        assert_eq!(status.latest_version.as_deref(), Some(tag.as_str()));
+        assert!(status.latest_url.as_deref().unwrap().contains(tag.as_str()));
         assert!(!status.latest_prerelease);
         assert!(!status.checking);
         assert_eq!(status.error, None);
@@ -935,7 +945,7 @@ mod tests {
         assert_eq!(saved.last_update_check_at, status.last_checked_at);
         assert_eq!(
             saved.last_notified_update_version.as_deref(),
-            Some("v0.2.0")
+            Some(tag.as_str())
         );
 
         // Second automatic check (simulating a restart: fresh AppState
@@ -946,14 +956,14 @@ mod tests {
         let status2 = run_update_check(&state2, false).await;
         assert!(status2.update_available);
         assert!(!should_notify_update(
-            "v0.2.0",
+            &tag,
             &None,
             &None,
             &load_app_state(&app_state_path).last_notified_update_version,
         ));
         assert_eq!(
             load_app_state(&app_state_path).last_notified_update_version.as_deref(),
-            Some("v0.2.0")
+            Some(tag.as_str())
         );
         task.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -961,10 +971,11 @@ mod tests {
 
     #[tokio::test]
     async fn run_update_check_manual_never_notifies_but_updates_state() {
+        let tag = test_next_release_tag();
         let dir = temp_dir("check_manual");
         let app_state_path = dir.join("app_state.json");
         let (addr, _seen, task) =
-            mock_github_server(200, release_body("v0.2.0", false, false)).await;
+            mock_github_server(200, release_body(&tag, false, false)).await;
         let state = check_state(format!("http://{addr}"), app_state_path.clone());
 
         // Manual check shows the state but records no notification.
@@ -982,7 +993,7 @@ mod tests {
         assert!(status.update_available);
         assert_eq!(
             load_app_state(&app_state_path).last_notified_update_version.as_deref(),
-            Some("v0.2.0")
+            Some(tag.as_str())
         );
         task.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -990,10 +1001,11 @@ mod tests {
 
     #[tokio::test]
     async fn run_update_check_skipped_version_is_not_available() {
+        let tag = test_next_release_tag();
         let dir = temp_dir("check_skipped");
         let app_state_path = dir.join("app_state.json");
         let (addr, _seen, task) =
-            mock_github_server(200, release_body("v0.2.0", false, false)).await;
+            mock_github_server(200, release_body(&tag, false, false)).await;
         let mut state = check_state(format!("http://{addr}"), app_state_path.clone());
         // Skip via config (the UI's PUT /api/config path).
         let mut cfg = Config::default();
@@ -1003,7 +1015,7 @@ mod tests {
         let status = run_update_check(&state, false).await;
         assert!(!status.update_available);
         assert_eq!(status.skipped_version.as_deref(), Some("0.2.0"));
-        assert_eq!(status.latest_version.as_deref(), Some("v0.2.0"));
+        assert_eq!(status.latest_version.as_deref(), Some(tag.as_str()));
         // No toast for a skipped version.
         assert_eq!(
             load_app_state(&app_state_path).last_notified_update_version,
@@ -1015,7 +1027,7 @@ mod tests {
         cfg.updates.skipped_version = None;
         state.config_service = crate::config_service::ConfigService::from_config(cfg);
         persist_update_bookkeeping(&state.app_state_path, |file| {
-            file.skipped_update_version = Some("v0.2.0".to_string());
+            file.skipped_update_version = Some(tag.clone());
         });
         let status = run_update_check(&state, false).await;
         assert!(!status.update_available);
@@ -1068,10 +1080,11 @@ mod tests {
 
     #[tokio::test]
     async fn view_update_status_reflects_a_later_skip() {
+        let tag = test_next_release_tag();
         let dir = temp_dir("view_skip");
         let app_state_path = dir.join("app_state.json");
         let (addr, _seen, task) =
-            mock_github_server(200, release_body("v0.2.0", false, false)).await;
+            mock_github_server(200, release_body(&tag, false, false)).await;
         let mut state = check_state(format!("http://{addr}"), app_state_path.clone());
         run_update_check(&state, true).await;
         assert!(view_update_status(&state).await.update_available);
@@ -1079,12 +1092,12 @@ mod tests {
         // Skip afterwards (as PUT /api/config would): the next view shows
         // the version as skipped without waiting for another check.
         let mut cfg = Config::default();
-        cfg.updates.skipped_version = Some("v0.2.0".to_string());
+        cfg.updates.skipped_version = Some(tag.clone());
         state.config_service = crate::config_service::ConfigService::from_config(cfg);
         let viewed = view_update_status(&state).await;
         assert!(!viewed.update_available);
-        assert_eq!(viewed.skipped_version.as_deref(), Some("v0.2.0"));
-        assert_eq!(viewed.latest_version.as_deref(), Some("v0.2.0"));
+        assert_eq!(viewed.skipped_version.as_deref(), Some(tag.as_str()));
+        assert_eq!(viewed.latest_version.as_deref(), Some(tag.as_str()));
         task.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
