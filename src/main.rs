@@ -770,6 +770,9 @@ fn run_log_watcher_loop(
     let mut debouncer = UrlDebouncer::new(Duration::from_secs(config.cooldown_sec));
     let mut current_world: Option<String> = None;
     let mut last_file_check = Instant::now();
+    let mut resolution = PlaybackTracker::default();
+    let mut pending = Vec::new();
+    let mut waiting_since = None;
     let mut pause_logged = false;
 
     while !*shutdown_rx.borrow() {
@@ -778,6 +781,11 @@ fn run_log_watcher_loop(
             match config_rx.try_recv() {
                 Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                     let new_config = config_service.snapshot().config.clone();
+                    if config.log_dir != new_config.log_dir {
+                        pending.clear();
+                        waiting_since = None;
+                        resolution = Default::default();
+                    }
                     apply_watcher_config(
                         &mut config,
                         &new_config,
@@ -804,35 +812,117 @@ fn run_log_watcher_loop(
         }
 
         if last_file_check.elapsed() >= file_check_interval {
-            let drained = watcher.check_for_newer_file();
-            if !paused {
-                process_events(
-                    drained,
-                    &extractor,
-                    &config.allowed_domains,
-                    &mut debouncer,
-                    &mut current_world,
-                    &event_tx,
-                );
-            }
+            pending.extend(watcher.check_for_newer_file());
             last_file_check = Instant::now();
         }
-
-        // Events are also polled while paused: offsets keep advancing and
-        // pending tails are confirmed, so a resume sees only fresh lines.
-        let events = watcher.poll_events();
-        if !paused {
+        pending.extend(watcher.poll_events());
+        if paused {
+            pending.clear();
+            waiting_since = None;
+            resolution = Default::default();
+        } else {
+            // The two following headers can be confirmed on a later poll.
+            // Keep only the incomplete suffix; unmatched requests fall back.
+            let mut ready = pending.len();
+            if let Some(index) = pending.iter().enumerate().rev().take(2)
+                .find(|(_, e)| e.lines.first().is_some_and(|l| crate::url_filter::playlist_request(&l.content)))
+                .map(|(i, _)| i)
+            {
+                if waiting_since.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1) {
+                    ready = index;
+                }
+            }
+            if ready == pending.len() {
+                waiting_since = None;
+            }
             process_events(
-                events,
+                &pending[..ready],
                 &extractor,
+                &mut resolution,
                 &config.allowed_domains,
                 &mut debouncer,
                 &mut current_world,
                 &event_tx,
             );
+            pending.drain(..ready);
         }
 
         std::thread::sleep(poll_interval);
+    }
+}
+
+/// A playlist match cannot span a rotation, a gap, or a catch-up boundary.
+fn track_after(events: &[LogEvent], index: usize) -> Option<String> {
+    let request = events.get(index)?;
+    let line = request.lines.first()?;
+    if !crate::url_filter::playlist_request(&line.content) {
+        return None;
+    }
+    let pair = events.get(index + 1..index + 3)?;
+    for (i, next) in pair.iter().enumerate() {
+        if next.source_file != request.source_file || next.generation != request.generation
+            || next.catch_up != request.catch_up || next.first_line_number() != line.line_number + i + 1
+        {
+            return None;
+        }
+    }
+    crate::url_filter::playlist_track(
+        &line.content, &pair[0].lines.first()?.content, &pair[1].lines.first()?.content,
+    )
+}
+
+const PLAYBACK_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct PlaybackTracker {
+    resolution: crate::url_filter::Resolution,
+    active: Option<Attempt>,
+    previous: Option<(Instant, i64)>,
+}
+
+struct Attempt {
+    event: UrlDetectedEvent,
+    generation: u64,
+    started: Instant,
+    timestamp: i64,
+    terminal: bool,
+}
+
+impl PlaybackTracker {
+    fn invalidate(&mut self) {
+        if let Some(old) = self.active.take() {
+            self.previous = Some((old.started, old.timestamp));
+        }
+    }
+
+    fn observe(&mut self, source: &str, generation: u64, number: usize, timestamp: i64,
+               line: &str) -> Option<RelayEvent> {
+        let outcome = detect_playback_outcome(line)?;
+        let a = self.active.as_mut()?;
+        if a.terminal || a.event.source_file != source || a.generation != generation
+            || number <= a.event.line_number || a.started.elapsed() > PLAYBACK_WINDOW
+            || !(0..=60).contains(&(timestamp - a.timestamp))
+        {
+            return None;
+        }
+        // Never guess which player failed when attempts overlap. A URL in
+        // the diagnostic is evidence only, never a navigation destination.
+        let mut tagged = false;
+        for word in line.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')')) {
+            if word.contains("://") {
+                if word.trim_end_matches([',', '.']) != a.event.url {
+                    return None;
+                }
+                tagged = true;
+            }
+        }
+        if !tagged && self.previous.is_some_and(|(at, ts)| {
+            at.elapsed() <= PLAYBACK_WINDOW && timestamp - ts <= 60
+        }) {
+            return None;
+        }
+        a.terminal = true;
+        Some(RelayEvent::PlaybackOutcome(outcome, a.event.event_id.clone()?))
     }
 }
 
@@ -840,8 +930,9 @@ fn run_log_watcher_loop(
 /// header plus its continuation lines, so a URL, a world change, and a
 /// playback outcome that belong together stay together.
 fn process_events(
-    events: Vec<LogEvent>,
+    events: &[LogEvent],
     extractor: &UrlExtractor,
+    tracker: &mut PlaybackTracker,
     allowed_domains: &[String],
     debouncer: &mut UrlDebouncer,
     current_world: &mut Option<String>,
@@ -850,7 +941,7 @@ fn process_events(
     // One clock reading per batch: catch-up age checks compare the event's
     // own log timestamp against local wall-clock time.
     let now_naive = now_local_naive_secs();
-    'events: for event in events {
+    'events: for (index, event) in events.iter().enumerate() {
         let header_ts = event
             .lines
             .first()
@@ -860,6 +951,7 @@ fn process_events(
         // five-minute window are not reprocessed at all (the same window
         // used when a rejected domain is reprocessed).
         if event.catch_up {
+            tracker.invalidate();
             if let Some((_, ts_secs)) = header_ts {
                 if crate::time_utils::age_secs_from_naive(ts_secs, now_naive)
                     > CATCH_UP_MAX_AGE_SECS
@@ -879,10 +971,22 @@ fn process_events(
             let parsed_ts = parse_vrchat_timestamp(&line.content);
 
             if let Some(room) = extract_entering_room(&line.content) {
+                *tracker = Default::default();
                 *current_world = Some(room);
             }
 
-            if let Some(raw_url) = extractor.extract(&line.content) {
+            if let Some(mut raw_url) = tracker.resolution.input(
+                extractor, &line.source_file, event.generation, line.line_number, &line.content,
+            ) {
+                if line.line_number == event.first_line_number() {
+                    raw_url = track_after(events, index).unwrap_or(raw_url);
+                }
+                let timestamp = parsed_ts.as_ref().or(header_ts.as_ref()).map(|t| t.1);
+                if tracker.active.as_ref().is_some_and(|a| a.event.url != raw_url
+                    || a.generation != event.generation || a.event.source_file != line.source_file)
+                {
+                    tracker.invalidate();
+                }
                 match validate_url(&raw_url, allowed_domains) {
                     Ok(valid_url) => {
                         let norm = normalize_url(&valid_url);
@@ -936,6 +1040,16 @@ fn process_events(
                             )),
                             catch_up: event.catch_up,
                         };
+                        tracker.invalidate();
+                        if let Some(timestamp) = timestamp.filter(|_| !event.catch_up) {
+                            tracker.active = Some(Attempt {
+                                event: detected.clone(),
+                                generation: event.generation,
+                                started: Instant::now(),
+                                timestamp,
+                                terminal: false,
+                            });
+                        }
                         if event_tx
                             .blocking_send(RelayEvent::UrlDetected {
                                 event: detected,
@@ -987,9 +1101,12 @@ fn process_events(
             if event.catch_up {
                 continue;
             }
-            if let Some(outcome) = detect_playback_outcome(&line.content) {
+            let Some((_, ts)) = parsed_ts.as_ref().or(header_ts.as_ref()) else { continue };
+            if let Some(result) = tracker.observe(
+                &line.source_file, event.generation, line.line_number, *ts, &line.content,
+            ) {
                 if event_tx
-                    .blocking_send(RelayEvent::PlaybackOutcome(outcome))
+                    .blocking_send(result)
                     .is_err()
                 {
                     break 'events;
@@ -1074,13 +1191,10 @@ async fn run_dispatcher(
         );
     }
 
-    let mut last_relay_launch: Option<Instant> = None;
-    let relay_launch_guard = Duration::from_secs(3);
-
     let mut last_url_at: Option<Instant> = None;
     let mut active_history_id: Option<u64> = None;
     let mut last_outcome: Option<PlaybackOutcome> = None;
-    let playback_window = Duration::from_secs(60);
+    let mut allow_new = true;
     let mut mute_rechecks: VecDeque<tokio::time::Instant> = VecDeque::new();
 
     // Shutdown signal (Ctrl+C, tray quit, POST /api/shutdown). The
@@ -1212,54 +1326,18 @@ async fn run_dispatcher(
                         // Computed before `entry` is moved into history.
                         let enrich_url = entry.metadata_url().to_string();
 
-                        match mode {
-                            TabControlMode::LocalRelay => {
-                                {
-                                    let mut latest = state.latest_event.write().await;
-                                    *latest = Some(event.clone());
-                                }
-                                let _ = state.tx.send(event.clone());
-
-                                let active_clients = state.connected_clients.load(Ordering::SeqCst);
-                                let recently_launched = last_relay_launch
-                                    .map(|t| t.elapsed() < relay_launch_guard)
-                                    .unwrap_or(false);
-
-                                if active_clients == 0 && !recently_launched {
-                                    let relay_url =
-                                        format!("http://127.0.0.1:{}/", live_config.local_server_port);
-                                    info!("No active relay tab connected; opening {relay_url}");
-                                    if let Err(err) =
-                                        browser::open_url(&live_config.browser_command, &relay_url)
-                                    {
-                                        error!("{err}");
-                                    } else {
-                                        last_relay_launch = Some(Instant::now());
-                                    }
-                                }
-
-                                push_history_entry(&state, entry).await;
-                                publish_status(&state, "loading", current_muted).await;
-
-                                if live_config.detailed_log_mode {
-                                    let st = state.clone();
-                                    let target_url = enrich_url.clone();
-                                    tokio::spawn(async move {
-                                        enrich_history_metadata(st, entry_id, target_url).await;
-                                    });
-                                }
-                            }
-                            TabControlMode::Cdp => {
-                                if let Err(err) = cdp.navigate(&event.url).await {
-                                    error!("CDP navigation failed: {err}");
-                                }
-                            }
-                            TabControlMode::NewTab => {
-                                if let Err(err) =
-                                    browser::open_url(&live_config.browser_command, &event.url)
-                                {
-                                    error!("{err}");
-                                }
+                        *state.pending_fallback.lock().await = None;
+                        *state.latest_event.write().await = Some(event.clone());
+                        if mode == TabControlMode::LocalRelay {
+                            let _ = state.tx.send(event);
+                            push_history_entry(&state, entry).await;
+                            publish_status(&state, "loading", current_muted).await;
+                            if live_config.detailed_log_mode {
+                                let st = state.clone();
+                                let target_url = enrich_url.clone();
+                                tokio::spawn(async move {
+                                    enrich_history_metadata(st, entry_id, target_url).await;
+                                });
                             }
                         }
                     }
@@ -1268,6 +1346,7 @@ async fn run_dispatcher(
                         host,
                         world_name,
                     } => {
+                        *state.pending_fallback.lock().await = None;
                         // Record the rejection (§5.1): aggregate per host,
                         // persist, push the WS events, and toast unless the
                         // host is on the suppression list.
@@ -1316,19 +1395,22 @@ async fn run_dispatcher(
                             }
                         }
                     }
-                    RelayEvent::PlaybackOutcome(outcome) => {
-                        let within_window = last_url_at
-                            .map(|t| t.elapsed() <= playback_window)
-                            .unwrap_or(false);
-                        if !within_window {
+                    RelayEvent::PlaybackOutcome(outcome, attempt_id) => {
+                        let Some(started) = last_url_at else { continue };
+                        if started.elapsed() > PLAYBACK_WINDOW || last_outcome.is_some()
+                            || !state.monitoring_active.load(Ordering::SeqCst)
+                        {
+                            continue;
+                        }
+                        let Some(event) = state.latest_event.read().await.clone() else { continue };
+                        if event.event_id.as_ref() != Some(&attempt_id)
+                            || validate_url(&event.url, &live_config.allowed_domains).is_err()
+                        {
                             continue;
                         }
 
                         match outcome {
                             PlaybackOutcome::Succeeded => {
-                                if last_outcome == Some(PlaybackOutcome::Succeeded) {
-                                    continue;
-                                }
                                 last_outcome = Some(PlaybackOutcome::Succeeded);
                                 info!("VRChat playback succeeded");
 
@@ -1359,9 +1441,6 @@ async fn run_dispatcher(
                             }
                             PlaybackOutcome::Failed => {
                                 mute_rechecks.clear();
-                                if last_outcome == Some(PlaybackOutcome::Failed) {
-                                    continue;
-                                }
                                 last_outcome = Some(PlaybackOutcome::Failed);
                                 info!("VRChat playback failed");
 
@@ -1415,6 +1494,45 @@ async fn run_dispatcher(
                                             .await;
                                     }
                                 }
+                                match mode {
+                                    TabControlMode::LocalRelay => {
+                                        // At most one automatic launch per session, even
+                                        // if the management page loses its WS connection.
+                                        let first = std::mem::take(&mut allow_new);
+                                        let msg = RelayUiMessage::PlaybackFallback {
+                                            event,
+                                            allow_new: first,
+                                        };
+                                        let mut slot = state.pending_fallback.lock().await;
+                                        if let Err(err) = state.ui_tx.send(msg) {
+                                            *slot = Some((started, err.0));
+                                            drop(slot);
+                                            if first {
+                                                let relay_url = format!(
+                                                    "http://127.0.0.1:{}/",
+                                                    live_config.local_server_port
+                                                );
+                                                if let Err(err) = browser::open_url(
+                                                    &live_config.browser_command, &relay_url,
+                                                ) {
+                                                    error!("{err}");
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TabControlMode::Cdp => {
+                                        if let Err(err) = cdp.navigate(&event.url).await {
+                                            error!("CDP navigation failed: {err}");
+                                        }
+                                    }
+                                    TabControlMode::NewTab => {
+                                        if let Err(err) =
+                                            browser::open_url(&live_config.browser_command, &event.url)
+                                        {
+                                            error!("{err}");
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1451,6 +1569,33 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn stale_results_cannot_drive_another_source_or_generation() {
+        let mut tracker = PlaybackTracker::default();
+        tracker.active = Some(Attempt {
+            event: UrlDetectedEvent {
+                url: "https://youtu.be/example".into(),
+                source_file: "a".into(),
+                line_number: 5,
+                log_timestamp: None,
+                event_id: Some("first".into()),
+                catch_up: false,
+            },
+            generation: 1,
+            started: Instant::now(),
+            timestamp: 100,
+            terminal: false,
+        });
+        let error = "[AVProVideo] Error: Loading failed.";
+        assert!(tracker.observe("b", 1, 6, 101, error).is_none());
+        assert!(tracker.observe("a", 2, 6, 101, error).is_none());
+        assert!(tracker.observe("a", 1, 4, 101, error).is_none());
+        assert!(tracker.observe("a", 1, 6, 99, error).is_none());
+        assert!(tracker.observe("a", 1, 6, 161, error).is_none());
+        assert!(tracker.observe("a", 1, 6, 160, error).is_some());
+        assert!(tracker.observe("a", 1, 7, 160, error).is_none());
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -1648,6 +1793,7 @@ mod tests {
 
         // A multi-line event: the failure marker is on a continuation line,
         // so it must be judged only once the event is confirmed.
+        append_line(&log_path, "2026.12.15 20:00:00 Log - [AVProVideo] Opening https://example.com/video");
         append_line(
             &log_path,
             "2026.12.15 20:00:01 Debug - [Behaviour] Exception caught:",
@@ -1667,7 +1813,11 @@ mod tests {
             .unwrap()
             .unwrap();
         match event {
-            RelayEvent::PlaybackOutcome(PlaybackOutcome::Failed) => {}
+            RelayEvent::UrlDetected { .. } => {}
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match tokio::time::timeout(Duration::from_secs(5), event_rx.recv()).await.unwrap().unwrap() {
+            RelayEvent::PlaybackOutcome(PlaybackOutcome::Failed, _) => {}
             other => panic!("unexpected event: {other:?}"),
         }
 

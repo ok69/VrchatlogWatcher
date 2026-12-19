@@ -610,7 +610,7 @@
       <div class="header">
         <h1>VRChat 動画自動オープン</h1>
         <div class="header-controls">
-          <button id="detailed-mode-btn" type="button" class="mode-toggle active">詳細ログモード: ON</button>
+          <button id="detailed-mode-btn" type="button" class="mode-toggle">詳細ログモード: OFF</button>
           <span id="monitoring-pill" class="pill ok">監視中</span>
           <div class="badge">
             <span id="status-dot" class="dot"></span>
@@ -619,7 +619,7 @@
         </div>
       </div>
       <p class="meta">
-        このタブを開いたままにすると、VRChat で再生された動画を専用タブへ自動で開きます。
+        VRChat で再生に失敗したときだけ、動画を専用タブで開きます。結果が分からない場合は手動で開けます。
       </p>
     </div>
 
@@ -655,6 +655,7 @@
       <div class="section-header">
         <div class="label" style="margin-bottom:0;">再生動画履歴</div>
         <div class="history-actions">
+          <button id="thumbnail-toggle" type="button" class="mode-toggle" aria-pressed="false" disabled>サムネイル: OFF</button>
           <span id="import-feedback" class="meta" style="margin-top:0;"></span>
           <button id="import-history-btn" type="button" class="secondary-btn">過去ログから履歴を作成</button>
         </div>
@@ -803,7 +804,11 @@
         </div>
         <div class="check-row">
           <input id="set-detailed-log" type="checkbox" />
-          <label for="set-detailed-log">詳細ログモード（履歴にタイトル・サムネイルを表示）</label>
+          <label for="set-detailed-log">詳細ログモード（タイトルなどの追加情報を取得）</label>
+        </div>
+        <div class="check-row">
+          <input id="set-thumbnails" type="checkbox" />
+          <label for="set-thumbnails">履歴にサムネイルを表示（画像の取得先に通信します）</label>
         </div>
         <div class="check-row">
           <input id="set-catch-up" type="checkbox" />
@@ -929,8 +934,10 @@
 
       const TARGET_WINDOW = "vrchat_watch_target";
       let currentUrl = "";
-      let lastEventKey = null;
-      let detailedLogMode = true;
+      let lastFallback = null;
+      let detailedLogMode = false;
+      let showThumbnails = false;
+      const thumbnailToggle = document.getElementById("thumbnail-toggle");
       let historyEntries = [];
       let searchQuery = "";
       let favoriteOnly = false;
@@ -1118,6 +1125,7 @@
         setFieldValue("set-file-check", cfg.file_check_interval_sec);
         setFieldChecked("set-auto-mute", cfg.auto_mute_browser);
         setFieldChecked("set-detailed-log", cfg.detailed_log_mode);
+        setFieldChecked("set-thumbnails", cfg.show_thumbnails);
         setFieldChecked("set-catch-up", cfg.catch_up_on_startup);
         const n = cfg.notifications || {};
         setFieldChecked("set-notif-enabled", n.enabled);
@@ -1149,6 +1157,7 @@
         cfg.file_check_interval_sec = Number(fieldValue("set-file-check"));
         cfg.auto_mute_browser = fieldChecked("set-auto-mute");
         cfg.detailed_log_mode = fieldChecked("set-detailed-log");
+        cfg.show_thumbnails = fieldChecked("set-thumbnails");
         cfg.catch_up_on_startup = fieldChecked("set-catch-up");
         cfg.notifications = {
           enabled: fieldChecked("set-notif-enabled"),
@@ -1626,7 +1635,45 @@
       }
 
       // ---- Config/status events from the server ----
+      function applyHistorySettings(cfg) {
+        showThumbnails = Boolean(cfg.show_thumbnails);
+        thumbnailToggle.textContent = "サムネイル: " + (showThumbnails ? "ON" : "OFF");
+        thumbnailToggle.setAttribute("aria-pressed", String(showThumbnails));
+        thumbnailToggle.classList.toggle("active", showThumbnails);
+        updateDetailedModeUi(cfg.detailed_log_mode);
+      }
+
+      async function refreshHistorySettings() {
+        try {
+          const response = await fetch("/api/config");
+          if (!response.ok) return;
+          applyHistorySettings((await response.json()).config);
+          thumbnailToggle.disabled = false;
+        } catch (err) {
+          console.error("Failed to load history settings", err);
+        }
+      }
+
+      thumbnailToggle.addEventListener("click", async function () {
+        thumbnailToggle.disabled = true;
+        try {
+          const response = await fetch("/api/config", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json", ...csrfHeaders() },
+            body: JSON.stringify({ show_thumbnails: !showThumbnails })
+          });
+          if (!response.ok) throw new Error("save");
+          applyHistorySettings((await response.json()).config);
+          importFeedbackEl.textContent = "";
+        } catch (err) {
+          importFeedbackEl.textContent = "サムネイル設定を保存できませんでした";
+        } finally {
+          thumbnailToggle.disabled = false;
+        }
+      });
+
       function handleConfigChanged(ev) {
+        refreshHistorySettings();
         if (!ev) return;
         if (ev.restart_required) {
           restartNoticeEl.classList.add("visible");
@@ -1828,7 +1875,7 @@
           const li = document.createElement("li");
           const badge = statusBadgeInfo(item.playback_status, item.browser_muted);
 
-          if (!detailedLogMode) {
+          if (!detailedLogMode && !showThumbnails) {
             li.style.display = "flex";
             li.style.flexDirection = "column";
 
@@ -1875,9 +1922,8 @@
             navigateTarget(item.url);
           });
 
-          if (meta.thumbnail_url) {
+          if (showThumbnails && meta.thumbnail_url) {
             const img = document.createElement("img");
-            img.src = meta.thumbnail_url;
             img.alt = meta.title || "動画サムネイル";
             img.loading = "lazy";
             img.referrerPolicy = "no-referrer";
@@ -1885,6 +1931,7 @@
               thumbWrap.innerHTML = "";
               thumbWrap.appendChild(createPlaceholderThumb(meta.site_name));
             });
+            img.src = meta.thumbnail_url;
             thumbWrap.appendChild(img);
           } else {
             thumbWrap.appendChild(createPlaceholderThumb(meta.site_name));
@@ -1940,14 +1987,14 @@
           body.appendChild(titleBtn);
           body.appendChild(pillRow);
           body.appendChild(urlEl);
-          body.appendChild(detailEl);
+          if (detailedLogMode) body.appendChild(detailEl);
           body.appendChild(createHistoryCardActions(item));
 
           if (hasDuplicates && isExpanded) {
             body.appendChild(createGroupChildrenList(group));
           }
 
-          li.appendChild(thumbWrap);
+          if (showThumbnails) li.appendChild(thumbWrap);
           li.appendChild(body);
           historyList.appendChild(li);
         }
@@ -2248,13 +2295,76 @@
         renderHistory();
       }
 
-      function navigateTarget(url) {
+      // Each management tab receives the same WS events. Only one document
+      // drives automatic navigation. Release on pagehide, including bfcache.
+      let drivesPlayback = false;
+      let releaseDriver;
+      let driverRequest;
+      function electDriver(manual = false) {
+        if (!navigator.locks) return;
+        driverRequest?.abort();
+        const request = new AbortController();
+        driverRequest = request;
+        // The tab where the user actually opened a player must own subsequent
+        // switches, even when a different management page was loaded first.
+        const options = manual ? { steal: true } : { signal: request.signal };
+        navigator.locks.request(TARGET_WINDOW, options, async () => {
+          if (request.signal.aborted) return;
+          drivesPlayback = true;
+          await new Promise(resolve => { releaseDriver = resolve; });
+        }).catch(err => {
+          if (request.signal.aborted) return;
+          drivesPlayback = false;
+          releaseDriver?.();
+          if (err.name === "AbortError") electDriver();
+          else console.error(err);
+        });
+      }
+      window.addEventListener("pagehide", () => {
+        drivesPlayback = false;
+        driverRequest?.abort();
+        releaseDriver?.();
+      });
+      window.addEventListener("pageshow", ev => { if (ev.persisted) electDriver(); });
+      electDriver();
+
+      let videoWindow = null;
+      function manualFallback() {
+        popupWarning.textContent = "動画タブとの接続を確認できないため、自動で開きません。必要なら「動画ページを開く」を押してください。";
+        popupWarning.classList.add("visible");
+      }
+      function navigateTarget(url, automatic = false, allowNew = false) {
         if (!url) return;
+        // Cross-site navigations may clear window.name. Keep the actual
+        // WindowProxy while it is reachable, even when the name disappears.
+        if (videoWindow && !videoWindow.closed) {
+          try {
+            videoWindow.location.href = url;
+            try { videoWindow.focus(); } catch (_) {}
+            popupWarning.classList.remove("visible");
+            return;
+          } catch (_) {
+            manualFallback();
+            return;
+          }
+        }
+        // A closed proxy can also mean opener isolation. Never replace it
+        // automatically. The server remembers prior commands across reloads.
+        try {
+          if (automatic && (!allowNew || videoWindow || sessionStorage.getItem(TARGET_WINDOW))) {
+            return manualFallback();
+          }
+          sessionStorage.setItem(TARGET_WINDOW, "1");
+        } catch (_) {
+          if (automatic) return manualFallback();
+        }
         const win = window.open(url, TARGET_WINDOW);
+        videoWindow = win;
         if (!win || win.closed) {
-          popupWarning.classList.add("visible");
+          manualFallback();
         } else {
           popupWarning.classList.remove("visible");
+          if (!drivesPlayback) electDriver(true);
           try { win.focus(); } catch (_) {}
         }
       }
@@ -2266,7 +2376,7 @@
             ? "音声の状態: VRChat 側で再生中（ブラウザはミュート中）"
             : "音声の状態: VRChat 側で再生中";
         } else if (st.status === "failed") {
-          playbackStatusEl.textContent = "音声の状態: VRChat 側で再生不可（ブラウザで音声再生）";
+          playbackStatusEl.textContent = "VRChat 側で再生に失敗しました";
         } else {
           playbackStatusEl.textContent = st.browser_muted
             ? "音声の状態: 読み込み中（ブラウザはミュート中）..."
@@ -2311,21 +2421,20 @@
           loadRejected();
           return;
         }
+        if (ev.kind === "playback_fallback") {
+          const event = ev.event;
+          if (!event?.event_id || event.event_id === lastFallback) return;
+          lastFallback = event.event_id;
+          if (drivesPlayback) navigateTarget(event.url, true, ev.allow_new === true);
+          else if (!navigator.locks) manualFallback();
+          return;
+        }
         if (!ev.url) return;
-
-        const key = `${ev.source_file}:${ev.line_number}:${ev.url}`;
         const nowStr = new Date().toLocaleTimeString();
         currentUrl = ev.url;
         currentUrlEl.textContent = ev.url;
         currentMetaEl.textContent = `受信時刻: ${nowStr}`;
         manualBtn.disabled = false;
-
-        if (key === lastEventKey) {
-          return;
-        }
-        lastEventKey = key;
-
-        navigateTarget(ev.url);
       }
 
       async function loadInitialHistory() {
@@ -2341,7 +2450,6 @@
             currentUrlEl.textContent = latest.url;
             currentMetaEl.textContent = `受信時刻: ${latest.detected_at}`;
             manualBtn.disabled = false;
-            lastEventKey = `${latest.source_file}:${latest.line_number}:${latest.url}`;
           }
         } catch (err) {
           console.error("Failed to fetch initial history:", err);
@@ -2350,15 +2458,19 @@
 
       detailedModeBtn.addEventListener("click", async function () {
         const nextVal = !detailedLogMode;
-        updateDetailedModeUi(nextVal);
+        detailedModeBtn.disabled = true;
         try {
-          await fetch("/api/detailed-mode", {
+          const response = await fetch("/api/detailed-mode", {
             method: "POST",
             headers: { "Content-Type": "application/json", ...csrfHeaders() },
             body: JSON.stringify({ enabled: nextVal })
           });
+          if (!response.ok) throw new Error("save");
+          updateDetailedModeUi((await response.json()).detailed_log_mode);
         } catch (err) {
           console.error("Failed to update detailed mode:", err);
+        } finally {
+          detailedModeBtn.disabled = false;
         }
       });
 
@@ -2428,6 +2540,7 @@
         ws.onopen = function () {
           setStatus("connected", "準備OK（待機中）");
           loadInitialHistory();
+          refreshHistorySettings();
         };
         ws.onmessage = function (msg) {
           try {
