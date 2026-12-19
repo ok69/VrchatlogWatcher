@@ -1009,12 +1009,12 @@ mod tests {
         let mut state = check_state(format!("http://{addr}"), app_state_path.clone());
         // Skip via config (the UI's PUT /api/config path).
         let mut cfg = Config::default();
-        cfg.updates.skipped_version = Some("0.2.0".to_string());
+        cfg.updates.skipped_version = Some(tag.trim_start_matches('v').to_string());
         state.config_service = crate::config_service::ConfigService::from_config(cfg);
 
         let status = run_update_check(&state, false).await;
         assert!(!status.update_available);
-        assert_eq!(status.skipped_version.as_deref(), Some("0.2.0"));
+        assert_eq!(status.skipped_version.as_deref(), Some(tag.trim_start_matches('v')));
         assert_eq!(status.latest_version.as_deref(), Some(tag.as_str()));
         // No toast for a skipped version.
         assert_eq!(
