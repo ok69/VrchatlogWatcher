@@ -1,6 +1,4 @@
-# vrchat-url-relay
-
-## VRChatで動画が見られないときに、ブラウザで開けるツール
+# <img src="assets/branding/vrchatlogwatcher-icon.png" width="36" height="36" alt="" /> VRChat 動画自動オープン
 
 **VrchatlogWatcher** は、VRChatのワールドで動画が再生できないときに、元の動画ページをPCのブラウザで開くWindows向けツールです。
 
