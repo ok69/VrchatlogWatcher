@@ -770,6 +770,9 @@ fn run_log_watcher_loop(
     let mut debouncer = UrlDebouncer::new(Duration::from_secs(config.cooldown_sec));
     let mut current_world: Option<String> = None;
     let mut last_file_check = Instant::now();
+    let mut resolution = crate::url_filter::Resolution::default();
+    let mut pending = Vec::new();
+    let mut waiting_since = None;
     let mut pause_logged = false;
 
     while !*shutdown_rx.borrow() {
@@ -778,6 +781,11 @@ fn run_log_watcher_loop(
             match config_rx.try_recv() {
                 Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                     let new_config = config_service.snapshot().config.clone();
+                    if config.log_dir != new_config.log_dir {
+                        pending.clear();
+                        waiting_since = None;
+                        resolution = Default::default();
+                    }
                     apply_watcher_config(
                         &mut config,
                         &new_config,
@@ -804,44 +812,72 @@ fn run_log_watcher_loop(
         }
 
         if last_file_check.elapsed() >= file_check_interval {
-            let drained = watcher.check_for_newer_file();
-            if !paused {
-                process_events(
-                    drained,
-                    &extractor,
-                    &config.allowed_domains,
-                    &mut debouncer,
-                    &mut current_world,
-                    &event_tx,
-                );
-            }
+            pending.extend(watcher.check_for_newer_file());
             last_file_check = Instant::now();
         }
-
-        // Events are also polled while paused: offsets keep advancing and
-        // pending tails are confirmed, so a resume sees only fresh lines.
-        let events = watcher.poll_events();
-        if !paused {
+        pending.extend(watcher.poll_events());
+        if paused {
+            pending.clear();
+            waiting_since = None;
+            resolution = Default::default();
+        } else {
+            // The two following headers can be confirmed on a later poll.
+            // Keep only the incomplete suffix; unmatched requests fall back.
+            let mut ready = pending.len();
+            if let Some(index) = pending.iter().enumerate().rev().take(2)
+                .find(|(_, e)| e.lines.first().is_some_and(|l| crate::url_filter::playlist_request(&l.content)))
+                .map(|(i, _)| i)
+            {
+                if waiting_since.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1) {
+                    ready = index;
+                }
+            }
+            if ready == pending.len() {
+                waiting_since = None;
+            }
             process_events(
-                events,
+                &pending[..ready],
                 &extractor,
+                &mut resolution,
                 &config.allowed_domains,
                 &mut debouncer,
                 &mut current_world,
                 &event_tx,
             );
+            pending.drain(..ready);
         }
 
         std::thread::sleep(poll_interval);
     }
 }
 
+/// A playlist match cannot span a rotation, a gap, or a catch-up boundary.
+fn track_after(events: &[LogEvent], index: usize) -> Option<String> {
+    let request = events.get(index)?;
+    let line = request.lines.first()?;
+    if !crate::url_filter::playlist_request(&line.content) {
+        return None;
+    }
+    let pair = events.get(index + 1..index + 3)?;
+    for (i, next) in pair.iter().enumerate() {
+        if next.source_file != request.source_file || next.generation != request.generation
+            || next.catch_up != request.catch_up || next.first_line_number() != line.line_number + i + 1
+        {
+            return None;
+        }
+    }
+    crate::url_filter::playlist_track(
+        &line.content, &pair[0].lines.first()?.content, &pair[1].lines.first()?.content,
+    )
+}
+
 /// Handles confirmed log events. Events are the unit of log semantics: a
 /// header plus its continuation lines, so a URL, a world change, and a
 /// playback outcome that belong together stay together.
 fn process_events(
-    events: Vec<LogEvent>,
+    events: &[LogEvent],
     extractor: &UrlExtractor,
+    resolution: &mut crate::url_filter::Resolution,
     allowed_domains: &[String],
     debouncer: &mut UrlDebouncer,
     current_world: &mut Option<String>,
@@ -850,7 +886,7 @@ fn process_events(
     // One clock reading per batch: catch-up age checks compare the event's
     // own log timestamp against local wall-clock time.
     let now_naive = now_local_naive_secs();
-    'events: for event in events {
+    'events: for (index, event) in events.iter().enumerate() {
         let header_ts = event
             .lines
             .first()
@@ -882,7 +918,12 @@ fn process_events(
                 *current_world = Some(room);
             }
 
-            if let Some(raw_url) = extractor.extract(&line.content) {
+            if let Some(mut raw_url) = resolution.input(
+                extractor, &line.source_file, event.generation, line.line_number, &line.content,
+            ) {
+                if line.line_number == event.first_line_number() {
+                    raw_url = track_after(events, index).unwrap_or(raw_url);
+                }
                 match validate_url(&raw_url, allowed_domains) {
                     Ok(valid_url) => {
                         let norm = normalize_url(&valid_url);

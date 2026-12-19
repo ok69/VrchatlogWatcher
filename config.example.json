@@ -18,6 +18,7 @@
   "cdp_endpoint": "http://127.0.0.1:9222",
   "auto_mute_browser": true,
   "detailed_log_mode": false,
+  "show_thumbnails": false,
   "catch_up_on_startup": true,
   "notifications": {
     "enabled": true,

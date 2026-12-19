@@ -13,6 +13,20 @@ use crate::metadata::quick_metadata_hint;
 use crate::models::HistoryEntry;
 use crate::url_filter::{detect_playback_outcome, validate_url, PlaybackOutcome, UrlExtractor};
 
+fn imported_track(file: &mut File, offset: u64, request: &str) -> Option<String> {
+    use std::io::Read;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut reader = BufReader::new(file.take(8192));
+    let mut process = String::new();
+    let mut track = String::new();
+    reader.read_line(&mut process).ok()?;
+    reader.read_line(&mut track).ok()?;
+    if !track.ends_with('\n') {
+        return None;
+    }
+    crate::url_filter::playlist_track(request, &process, &track)
+}
+
 /// Maximum entries retained in the independent playback history store.
 pub const MAX_HISTORY_ENTRIES: usize = 1000;
 
@@ -412,6 +426,7 @@ pub fn scan_past_logs_with_options(
             continue;
         }
 
+        let mut resolution = crate::url_filter::Resolution::default();
         let mut consumed = start;
         let mut buf = Vec::new();
 
@@ -461,7 +476,16 @@ pub fn scan_past_logs_with_options(
             };
 
             let mut handled_url = false;
-            if let Some(raw_url) = extractor.extract(trimmed) {
+            if let Some(mut raw_url) = resolution.input(
+                &extractor, &file_name, generation, line_num, trimmed,
+            ) {
+                // Look ahead on the independent handle without advancing the
+                // scanner or its checkpoint. Bound the read even for broken logs.
+                if crate::url_filter::playlist_request(trimmed) {
+                    if let Some(track) = imported_track(&mut hash_file, line_end, trimmed) {
+                        raw_url = track;
+                    }
+                }
                 if let Ok(valid_url) = validate_url(&raw_url, allowed_domains) {
                     let content_key =
                         crate::url_normalizer::normalize_url(&valid_url).content_key;

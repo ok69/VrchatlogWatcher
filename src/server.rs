@@ -1097,8 +1097,12 @@ async fn import_history_handler(
 async fn detailed_mode_handler(
     State(state): State<AppState>,
     Json(req): Json<DetailedModeRequest>,
-) -> Json<DetailedModeResponse> {
-    state.detailed_log_mode.store(req.enabled, Ordering::SeqCst);
+) -> Result<Json<DetailedModeResponse>, ApiError> {
+    // Persist the same flag the settings form edits before notifying clients.
+    let _ = put_config_handler(
+        State(state.clone()),
+        Json(serde_json::json!({ "detailed_log_mode": req.enabled })),
+    ).await?;
     let _ = state.ui_tx.send(RelayUiMessage::DetailedMode {
         enabled: req.enabled,
     });
@@ -1123,9 +1127,9 @@ async fn detailed_mode_handler(
         }
     }
 
-    Json(DetailedModeResponse {
+    Ok(Json(DetailedModeResponse {
         detailed_log_mode: req.enabled,
-    })
+    }))
 }
 
 async fn enrich_batch_metadata(state: AppState, targets: Vec<(u64, String)>) {

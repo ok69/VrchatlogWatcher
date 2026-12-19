@@ -1035,3 +1035,87 @@ async fn history_import_dedupes_after_checkpoint_write_failure() {
     assert_one_persisted_import(&app);
     assert!(checkpoints.is_file(), "safe retry did not save the checkpoint");
 }
+
+const DELIVERY: &str = "\
+2026.12.19 12:00:00 Debug      -  [Video Playback] Attempting to resolve URL 'https://www.youtube.com/watch?v=aaaaaaaaaaa'
+2026.12.19 12:00:02 Debug      -  [Video Playback] URL 'https://www.youtube.com/watch?v=aaaaaaaaaaa' resolved to 'https://manifest.googlevideo.com/synthetic'
+2026.12.19 12:00:02 Debug      -  [AVProVideo] Opening https://manifest.googlevideo.com/synthetic (offset 0) with API MediaFoundation\n";
+const REDIRECT: &str = "2026.12.19 12:00:04 Debug      -  [Video Playback] Attempting to resolve URL 'https://hitsub.net/vrc/playlist/youtube_redirect.php?index=1&id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'\n";
+const TRACK: &str = "\
+2026.12.19 12:00:04 Debug      -  NativeProcess.Start: started process id [123]: Tools/yt-dlp.exe (...)
+2026.12.19 12:00:04 Debug      -  [<color=#EF6291>YamaStream</color>] Play track: https://www.youtube.com/watch?v=bbbbbbbbbbb.\n";
+
+#[tokio::test]
+async fn delivery_and_playlist_are_not_new_domains() {
+    let mut app = TestApp::spawn("playlist", SEED_LOG).await;
+    app.connect_ws().await;
+    app.append_log(DELIVERY);
+    app.wait_ws(Duration::from_secs(5), |v| {
+        is_url_event(v, "https://www.youtube.com/watch?v=aaaaaaaaaaa")
+    }).await;
+    app.append_log(REDIRECT);
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    app.append_log(TRACK);
+    app.wait_ws(Duration::from_secs(5), |v| {
+        is_url_event(v, "https://www.youtube.com/watch?v=bbbbbbbbbbb")
+    }).await;
+    let history = app.wait_history(Duration::from_secs(3), |v| {
+        v["entries"].as_array().is_some_and(|e| e.len() == 2)
+    }).await;
+    assert_eq!(history["entries"][0]["line_number"], 5);
+    let endpoint = format!("http://127.0.0.1:{}/api/rejected-domains", app.port);
+    let rejected: Value = app.http.get(&endpoint).send().await.unwrap().json().await.unwrap();
+    assert_eq!(rejected["events"], serde_json::json!([]));
+    // Neither a later independent open nor an unpaired redirect is exempt.
+    app.append_log("2026.12.19 12:00:06 Debug - [AVProVideo] Opening https://manifest.googlevideo.com/synthetic\n");
+    app.append_log(REDIRECT);
+    for _ in 0..50 {
+        let r: Value = app.http.get(&endpoint).send().await.unwrap().json().await.unwrap();
+        if r["events"].as_array().unwrap().len() == 2 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("independent requests must use the normal allow-list");
+}
+
+#[tokio::test]
+async fn playlist_import_matches_live_with_redirect_allowed() {
+    let input = format!("{DELIVERY}{REDIRECT}{TRACK}");
+    let mut app = TestApp::spawn("playlist_import", &input).await;
+    let mut cfg: Value = serde_json::from_slice(&fs::read(&app.config_path).unwrap()).unwrap();
+    cfg["allowed_domains"] = serde_json::json!(["youtube.com", "hitsub.net", "googlevideo.com"]);
+    fs::write(&app.config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    app.restart().await;
+    assert_import_counts(&app, 2, 2).await;
+    let history = app.history().await;
+    let entries = history["entries"].as_array().unwrap();
+    assert!(entries.iter().all(|v| v["url"].as_str().unwrap().starts_with("https://www.youtube.com/watch?v=")));
+    assert_import_counts(&app, 0, 2).await;
+}
+
+#[tokio::test]
+async fn thumbnail_and_detail_preferences_persist_independently() {
+    let mut app = TestApp::spawn("display_prefs", SEED_LOG).await;
+    let token = app.csrf_token().await;
+    let base = format!("http://127.0.0.1:{}", app.port);
+    for (endpoint, patch, thumbnails, details) in [
+        ("config", serde_json::json!({"show_thumbnails": true}), true, false),
+        ("detailed-mode", serde_json::json!({"enabled": true}), true, true),
+        ("config", serde_json::json!({"show_thumbnails": false}), false, true),
+    ] {
+        let url = format!("{base}/api/{endpoint}");
+        let req = if endpoint == "config" { app.http.put(url) } else { app.http.post(url) };
+        let resp = req.header("X-CSRF-Token", &token).json(&patch).send().await.unwrap();
+        assert!(resp.status().is_success());
+        let cfg: Value = serde_json::from_slice(&fs::read(&app.config_path).unwrap()).unwrap();
+        assert_eq!(cfg["show_thumbnails"], thumbnails);
+        assert_eq!(cfg["detailed_log_mode"], details);
+        assert!(cfg["allowed_domains"].as_array().unwrap().len() > 1);
+    }
+    app.restart().await;
+    let cfg: Value = app.http.get(format!("http://127.0.0.1:{}/api/config", app.port))
+        .send().await.unwrap().json().await.unwrap();
+    assert_eq!(cfg["config"]["detailed_log_mode"], true);
+    assert_eq!(cfg["config"]["show_thumbnails"], false);
+}

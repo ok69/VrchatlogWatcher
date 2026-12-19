@@ -52,17 +52,78 @@ pub fn detect_playback_outcome(line: &str) -> Option<PlaybackOutcome> {
 
     // VRChat logs `[Video Playback] URL '<orig>' resolved to '<resolved>'`.
     // When yt-dlp fails, <orig> == <resolved>; when it succeeds for YouTube/HLS, they differ.
-    if let Some(rest) = line.split("[Video Playback] URL '").nth(1) {
-        if let Some((orig, after_orig)) = rest.split_once("' resolved to '") {
-            if let Some((resolved, _)) = after_orig.split_once('\'') {
-                if !orig.is_empty() && !resolved.is_empty() && orig != resolved {
-                    return Some(PlaybackOutcome::Succeeded);
-                }
+    resolved_destination(line).map(|_| PlaybackOutcome::Succeeded)
+}
+
+fn resolved_destination(line: &str) -> Option<&str> {
+    let (_, rest) = line.split_once("[Video Playback] URL '")?;
+    let (original, result) = rest.split_once("' resolved to '")?;
+    let (destination, _) = result.split_once('\'')?;
+    (!original.is_empty() && destination != original && !destination.is_empty())
+        .then_some(destination)
+}
+
+/// AVPro may open the stream reported on the previous resolution line.
+/// A different input, source, or generation is always evaluated normally.
+#[derive(Default)]
+pub struct Resolution {
+    next: Option<(String, u64, usize, String)>,
+}
+
+impl Resolution {
+    pub fn input(
+        &mut self,
+        extractor: &UrlExtractor,
+        source: &str,
+        generation: u64,
+        number: usize,
+        line: &str,
+    ) -> Option<String> {
+        let previous = self.next.take();
+        if let Some(destination) = resolved_destination(line) {
+            self.next = Some((source.to_owned(), generation, number + 1, destination.to_owned()));
+        }
+        let input = extractor.extract(line)?;
+        if let Some((file, gen, expected, result)) = previous {
+            if file == source && gen == generation && expected == number
+                && line.contains("[AVProVideo] Opening ") && result == input
+            {
+                return None;
             }
         }
+        Some(input)
     }
+}
 
-    None
+/// Match the observed playlist endpoint only, not the host in general.
+pub fn playlist_request(line: &str) -> bool {
+    let Some((_, query)) = line.trim_end().split_once(
+        "[Video Playback] Attempting to resolve URL 'https://hitsub.net/vrc/playlist/youtube_redirect.php?index=",
+    ) else {
+        return false;
+    };
+    let Some((index, id)) = query.strip_suffix('\'').and_then(|q| q.split_once("&id=")) else {
+        return false;
+    };
+    !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit())
+        && id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The playlist token is not a YouTube ID. Use only a matching three-line
+/// sequence. The caller still validates the result against allowed_domains.
+pub fn playlist_track(request: &str, process: &str, track: &str) -> Option<String> {
+    let stamp = request.get(..19)?;
+    if !process.starts_with(stamp) || !track.starts_with(stamp)
+        || !process.contains("NativeProcess.Start:") || !process.contains("yt-dlp")
+    {
+        return None;
+    }
+    let (_, body) = track.split_once(" -  ")?;
+    let raw = body.strip_prefix("[<color=#EF6291>YamaStream</color>] Play track: ")?;
+    let url = raw.trim_end().strip_suffix('.').unwrap_or(raw.trim_end());
+    let id = url.strip_prefix("https://www.youtube.com/watch?v=")?;
+    (id.len() == 11 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .then(|| url.to_owned())
 }
 
 /// Extracts and validates video URLs from VRChat log lines.
@@ -225,6 +286,39 @@ impl UrlDebouncer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_matching_delivery_open_is_consumed() {
+        let extractor = UrlExtractor::new();
+        let resolved = "[Video Playback] URL 'https://a.test' resolved to 'https://b.test/v'";
+        for (source, generation, number, input) in [
+            ("a", 1, 2, "[AVProVideo] Opening https://c.test/v"),
+            ("b", 1, 2, "[AVProVideo] Opening https://b.test/v"),
+            ("a", 2, 2, "[AVProVideo] Opening https://b.test/v"),
+            ("a", 1, 3, "[AVProVideo] Opening https://b.test/v"),
+            ("a", 1, 2, "[Video Playback] Resolving URL 'https://b.test/v'"),
+        ] {
+            let mut state = Resolution::default();
+            assert!(state.input(&extractor, "a", 1, 1, resolved).is_none());
+            assert!(state.input(&extractor, source, generation, number, input).is_some());
+        }
+    }
+
+    #[test]
+    fn playlist_requires_adjacent_matching_track_context() {
+        let request = "2026.12.19 12:00:04 Debug -  [Video Playback] Attempting to resolve URL 'https://hitsub.net/vrc/playlist/youtube_redirect.php?index=0&id=invalid'";
+        let process = "2026.12.19 12:00:04 Debug -  NativeProcess.Start: yt-dlp.exe";
+        let track = "2026.12.19 12:00:04 Debug -  [<color=#EF6291>YamaStream</color>] Play track: https://www.youtube.com/watch?v=aaaaaaaaaaa.";
+        assert!(!playlist_request(request));
+        let valid = request.replace("invalid", &"a".repeat(64));
+        assert!(playlist_request(&valid));
+        assert!(!playlist_request(&valid.replace("hitsub.net", "other.test")));
+        assert!(playlist_track(&valid, process, &track.replace("12:00:04", "12:00:05")).is_none());
+        assert!(playlist_track(&valid, process, &track.replace("youtube.com", "other.test")).is_none());
+        assert!(playlist_track(&valid, "other", track).is_none());
+        let url = playlist_track(&valid, process, track).unwrap();
+        assert!(validate_url(&url, &["hitsub.net".into()]).is_err());
+    }
 
     #[test]
     fn extracts_urls_from_supported_vrchat_log_patterns() {
