@@ -32,14 +32,11 @@
 単体,config::tests::v1_config_without_new_fields_loads_with_defaults,M02
 単体,config::tests::validation_rejects_bad_domains_and_accepts_good_ones,C02
 単体,config::tests::validation_rejects_out_of_range_values,C02
-統合,disallowed_domain_is_ignored,D01
-統合,duplicate_url_within_cooldown_sent_once,U03
 単体,history_export::tests::csv_escape_quotes_only_when_needed,X02
 単体,history_export::tests::csv_export_has_bom_rfc4180_quoting_and_unicode,X02 X03
 単体,history_export::tests::empty_export_still_has_header_and_zero_count,X01
 単体,history_export::tests::json_export_has_schema_version_count_and_entries,X01 X03
 単体,history_export::tests::query_date_parsing_accepts_both_separators_and_rejects_bad_days,X01
-統合,history_import_from_past_logs,H04
 単体,history_stats::tests::history_filter_favorite_world_query_and_status,H02
 単体,history_stats::tests::period_counts_today_week_month,H02
 単体,history_stats::tests::range_count_counts_inclusive_bounds,H02
@@ -55,7 +52,6 @@
 単体,metadata::tests::extracts_youtube_ids_from_all_url_forms,U04
 単体,metadata::tests::parses_nicovideo_id_and_thumbinfo_xml,U04
 単体,metadata::tests::parses_opengraph_meta_tags_with_relative_image_and_entities,U04
-統合,no_ws_client_opens_relay_url_via_browser_command,R02
 単体,notifications::tests::kind_switches_follow_settings,N01
 単体,notifications::tests::notifier_dedups_repeated_calls,N02
 単体,notifications::tests::should_notify_gates_on_settings_and_dedups_per_kind_and_target,N02
@@ -63,8 +59,6 @@
 単体,notifications::tests::toast_text_hides_details_when_show_title_is_off,N05
 単体,notifications::tests::toast_xml_escapes_and_carries_launch_arg,N05
 単体,platform::tests::single_instance_acquire_succeeds,T02
-統合,playback_failure_flips_status_to_failed,R05
-統合,playback_success_flips_status_to_playing,R05
 単体,rejected_events::tests::allow_removes_event_and_unknown_ids_fail,D06
 単体,rejected_events::tests::default_path_sits_next_to_config,D01
 単体,rejected_events::tests::eligibility_excludes_non_http_credentials_and_ip_hosts,S03
@@ -93,7 +87,6 @@
 単体,server::tests::status_and_config_endpoints,C01 C03 S02
 単体,server::tests::update_api_get_post_and_skip_flow,V02
 単体,server::tests::update_api_manual_check_failure_is_recorded_not_fatal,V03
-統合,switches_to_newer_log_file,R01
 単体,tests::apply_dispatcher_config_updates_live_settings,C05
 単体,tests::apply_watcher_config_recreates_watcher_on_log_dir_change,C05
 単体,tests::watcher_follows_config_pause_and_log_dir,T04
@@ -133,4 +126,61 @@
 単体,url_normalizer::tests::unparseable_input_falls_back_to_generic,U02
 単体,url_normalizer::tests::youtube_forms_collapse_to_one_content_key,U01
 単体,url_normalizer::tests::youtube_start_position_and_playlist_are_kept,U01
+単体,data_file::tests::recovery_keeps_previous_copy_and_non_utf8_bytes,M03
+単体,event_id::tests::content_ids_are_deterministic_and_depend_on_every_input,R01 H04
+単体,event_id::tests::legacy_ids_are_stable_and_distinguish_entries,R01 H04
+単体,event_id::tests::sha256_matches_published_test_vectors,R01 H04
+単体,file_identity::tests::identity_distinguishes_files_and_survives_hard_links,R01
+単体,file_identity::tests::keys_are_platform_tagged_and_stable,R01
+単体,history_export::tests::masked_export_replaces_urls_worlds_titles_with_stable_tokens,X03
+単体,history_store::tests::import_event_ids_match_between_two_scans_of_the_same_file,H04
+単体,history_store::tests::import_filter_never_drops_a_line_the_extractors_use,H04
+単体,history_store::tests::import_picks_up_lines_appended_after_a_completed_scan,H04
+単体,history_store::tests::import_resumes_from_a_sparse_checkpoint_instead_of_the_start,H04
+単体,history_store::tests::merge_is_idempotent_by_event_id_and_keeps_legacy_entries,H04
+単体,import_checkpoint::tests::default_path_sits_next_to_config,H04 M03
+単体,import_checkpoint::tests::round_trips_and_trims_old_sources,H04 M03
+単体,json_store::tests::round_trips_and_treats_missing_or_corrupt_as_absent,M03
+単体,log_cursor::tests::boundary_hash_depends_on_bytes_and_length,R01
+単体,log_cursor::tests::save_and_load_round_trip_keeps_offsets_and_generation,R01
+単体,log_cursor::tests::upsert_replaces_and_trims_oldest_sources,R01
+単体,log_watcher::tests::a_different_file_at_the_same_path_is_a_new_source,R01
+単体,log_watcher::tests::catch_up_disabled_skips_data_written_while_stopped,R01
+単体,log_watcher::tests::continuation_lines_belong_to_the_header_event_until_the_next_header,R01
+単体,log_watcher::tests::headerless_lines_form_separate_events,R01
+単体,log_watcher::tests::incomplete_multiline_event_is_rolled_back_as_a_whole,R01
+単体,log_watcher::tests::lines_carry_contiguous_byte_ranges_and_stable_raw_hashes,R01
+単体,log_watcher::tests::quiet_file_confirms_the_pending_tail_after_the_idle_grace,R01
+単体,log_watcher::tests::replaced_file_with_same_length_is_detected_by_boundary_hash,R01
+単体,log_watcher::tests::resumes_from_committed_cursor_and_marks_missed_events_as_catch_up,R01
+単体,log_watcher::tests::switching_files_confirms_the_previous_file_pending_tail,R01
+単体,log_watcher::tests::truncation_starts_a_new_generation_and_does_not_replay_old_lines,R01
+単体,server::tests::allow_save_error_keeps_pending_event_for_retry,D03 D05
+単体,server::tests::favorite_write_failure_does_not_change_memory,H01
+単体,server::tests::reprocess_window_includes_exactly_five_minutes,D04 D06
+単体,tests::continuation_line_failure_is_attributed_to_its_event,R05
+単体,tests::stale_results_cannot_drive_another_source_or_generation,R05
+単体,time_utils::tests::age_is_now_minus_timestamp,D06 R05
+単体,time_utils::tests::civil_seconds_are_monotonic_with_time,D06 R05
+単体,time_utils::tests::local_now_matches_its_own_label,D06
+単体,url_filter::tests::only_the_matching_delivery_open_is_consumed,R01 U01
+単体,url_filter::tests::playlist_requires_adjacent_matching_track_context,R01 U01
+単体,url_filter::tests::reject_credentials_before_domain_matching,S03
+統合,disallowed_domain_is_ignored,D01
+統合,duplicate_url_within_cooldown_sent_once,U03
+統合,history_import_from_past_logs,H04
+統合,no_ws_client_opens_relay_url_via_browser_command,R02
+統合,playback_failure_flips_status_to_failed,R05
+統合,playback_success_flips_status_to_playing,R05
+統合,switches_to_newer_log_file,R01
 統合,youtube_url_reaches_ws_and_history,R02 H02
+統合,catch_up_disabled_skips_urls_written_while_stopped,R01
+統合,cursor_resume_records_missed_urls_in_history_without_opening_browser,R01 H04
+統合,delivery_and_playlist_are_not_new_domains,R01 U01 S03
+統合,history_import_dedupes_after_checkpoint_write_failure,H04 M03
+統合,history_import_is_idempotent_and_resumes_after_restart,H04
+統合,history_import_retries_failed_save_after_restart,H04 M03
+統合,history_import_retries_failed_save_in_same_process,H04 M03
+統合,only_a_matching_failure_can_request_navigation,R02 R05
+統合,playlist_import_matches_live_with_redirect_allowed,H04 U01
+統合,thumbnail_and_detail_preferences_persist_independently,H05 C02 U04
