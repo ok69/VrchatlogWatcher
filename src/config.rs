@@ -135,6 +135,8 @@ pub struct Config {
     pub tab_control_mode: String,
     pub local_server_port: u16,
     pub cdp_endpoint: String,
+    /// Also open the source page when live VRChat playback succeeds.
+    pub open_on_success: bool,
     pub auto_mute_browser: bool,
     pub detailed_log_mode: bool,
     pub show_thumbnails: bool,
@@ -167,6 +169,7 @@ impl Default for Config {
             tab_control_mode: "local_relay".to_string(),
             local_server_port: 8765,
             cdp_endpoint: "http://127.0.0.1:9222".to_string(),
+            open_on_success: false,
             auto_mute_browser: true,
             // Coordinator decision (DESIGN.md §19): new configs default to
             // `false` so full URLs are not logged by default. An explicit

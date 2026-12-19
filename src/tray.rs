@@ -4,7 +4,7 @@
 //! hidden top-level window whose message loop runs on a dedicated std
 //! thread, so the tokio runtime is never blocked. No extra tray crate.
 //!
-//! Icon states (colour + tooltip): Normal (green), Playing (sky blue),
+//! Icon states: Normal (app icon), Playing (sky blue),
 //! Paused (amber), Warning (red). Left click opens the relay page;
 //! right click shows the menu. `TaskbarCreated` (Explorer restart)
 //! re-registers the icon.
@@ -168,6 +168,7 @@ pub(crate) mod tray_windows {
     const MENU_CHECK_UPDATE: usize = 1005;
     const MENU_QUIT: usize = 1006;
     const ICON_SIZE: i32 = 16;
+    const APP_ICON_ID: usize = 1; // build.rs
 
     struct TrayContext {
         cmd_tx: tokio::sync::mpsc::Sender<TrayCommand>,
@@ -235,6 +236,31 @@ pub(crate) mod tray_windows {
         }
     }
 
+    fn create_tray_icon(state: TrayIconState) -> Option<HICON> {
+        if state == TrayIconState::Normal {
+            let branded = unsafe {
+                GetModuleHandleW(None).ok().and_then(|module| {
+                    let instance: HINSTANCE = module.into();
+                    let resource = PCWSTR(APP_ICON_ID as *const u16);
+                    LoadImageW(
+                        instance,
+                        resource,
+                        IMAGE_ICON,
+                        GetSystemMetrics(SM_CXSMICON),
+                        GetSystemMetrics(SM_CYSMICON),
+                        LR_DEFAULTCOLOR,
+                    )
+                    .ok()
+                    .map(|handle| HICON(handle.0))
+                })
+            };
+            if branded.is_some() {
+                return branded;
+            }
+        }
+        create_circle_icon(icon_color(state))
+    }
+
     fn set_tooltip(data: &mut NOTIFYICONDATAW, text: &str) {
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         wide.truncate(127);
@@ -287,8 +313,7 @@ pub(crate) mod tray_windows {
             data.uID = 1;
             data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             data.uCallbackMessage = WM_TRAY;
-            data.hIcon = create_circle_icon(icon_color(TrayIconState::Normal))
-                .unwrap_or_default();
+            data.hIcon = create_tray_icon(TrayIconState::Normal).unwrap_or_default();
             set_tooltip(&mut data, "VrchatlogWatcher — 監視中");
             let _ = Shell_NotifyIconW(NIM_ADD, &data);
             if !data.hIcon.is_invalid() {
@@ -382,7 +407,7 @@ pub(crate) mod tray_windows {
             TrayIconState::Warning => 3,
         };
         if icons[idx].is_none() {
-            icons[idx] = create_circle_icon(icon_color(state));
+            icons[idx] = create_tray_icon(state);
         }
         unsafe {
             let mut data = NOTIFYICONDATAW::default();

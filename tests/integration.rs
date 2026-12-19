@@ -621,6 +621,43 @@ async fn only_a_matching_failure_can_request_navigation() {
 }
 
 #[tokio::test]
+async fn opt_in_opens_a_confirmed_success_once_and_keeps_failure_fallback() {
+    let mut app = TestApp::spawn("open-on-success", SEED_LOG).await;
+    let token = app.csrf_token().await;
+    let response = app.http.put(format!("http://127.0.0.1:{}/api/config", app.port))
+        .header("X-CSRF-Token", token)
+        .json(&serde_json::json!({"open_on_success": true}))
+        .send().await.unwrap();
+    assert!(response.status().is_success());
+    app.restart().await;
+    app.connect_ws().await;
+    app.append_log(concat!(
+        "2026.12.15 00:00:01 Log - [AVProVideo] Opening https://youtu.be/optin\n",
+        "2026.12.15 00:00:02 Log - [iwaSync3] The video is ready.\n",
+    ));
+    let data = app.drain_ws(Duration::from_secs(1)).await;
+    assert!(data.iter().any(|v| is_url_event(v, "https://youtu.be/optin")));
+    assert!(!data.iter().any(|v| v["kind"] == "playback_fallback"));
+    app.append_log(concat!(
+        "2026.12.15 00:00:03 Log - [iwaSync3] The video has started playing.\n",
+        "2026.12.15 00:00:04 Log - [iwaSync3] The video has started playing.\n",
+        "2026.12.15 00:00:05 Log - [AVProVideo] Opening https://denied.example/a\n",
+        "2026.12.15 00:00:06 Log - [iwaSync3] The video has started playing.\n",
+        "2026.12.15 00:00:07 Log - [AVProVideo] Opening https://youtu.be/failure\n",
+        "2026.12.15 00:00:08 Error - [AVProVideo] Error: Loading failed. https://youtu.be/failure\n",
+        "2026.12.15 00:00:09 Log - Test log event boundary.\n",
+    ));
+    let data = app.drain_ws(Duration::from_secs(3)).await;
+    let requests: Vec<_> = data.iter().filter(|v| v["kind"] == "playback_fallback").collect();
+    assert!(data.iter().any(|v| is_status(v, "playing")), "{data:?}");
+    assert_eq!(requests.len(), 2, "{data:?}");
+    assert_eq!(requests[0]["event"]["url"], "https://youtu.be/optin");
+    assert_eq!(requests[0]["allow_new"], true);
+    assert_eq!(requests[1]["event"]["url"], "https://youtu.be/failure");
+    assert_eq!(requests[1]["allow_new"], false);
+}
+
+#[tokio::test]
 async fn no_ws_client_opens_relay_url_via_browser_command() {
     let app = TestApp::spawn("noclient", SEED_LOG).await;
     // Deliberately no WS client: the dispatcher must launch the relay page URL.

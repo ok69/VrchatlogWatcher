@@ -799,6 +799,11 @@
           <div class="field-error" id="err-file-check"></div>
         </div>
         <div class="check-row">
+          <input id="set-open-on-success" type="checkbox" />
+          <label for="set-open-on-success">VRChatで再生できた動画もブラウザで開く</label>
+        </div>
+        <div class="hint">元の動画ページでも開きたいときに。再生結果が分からない動画は自動で開きません。</div>
+        <div class="check-row">
           <input id="set-auto-mute" type="checkbox" />
           <label for="set-auto-mute">VRChat 再生中はブラウザを自動ミュートする</label>
         </div>
@@ -1123,6 +1128,7 @@
         setFieldValue("set-log-dir", cfg.log_dir || "");
         setFieldValue("set-poll", cfg.poll_interval_ms);
         setFieldValue("set-file-check", cfg.file_check_interval_sec);
+        setFieldChecked("set-open-on-success", cfg.open_on_success);
         setFieldChecked("set-auto-mute", cfg.auto_mute_browser);
         setFieldChecked("set-detailed-log", cfg.detailed_log_mode);
         setFieldChecked("set-thumbnails", cfg.show_thumbnails);
@@ -1155,6 +1161,7 @@
         cfg.log_dir = fieldValue("set-log-dir");
         cfg.poll_interval_ms = Number(fieldValue("set-poll"));
         cfg.file_check_interval_sec = Number(fieldValue("set-file-check"));
+        cfg.open_on_success = fieldChecked("set-open-on-success");
         cfg.auto_mute_browser = fieldChecked("set-auto-mute");
         cfg.detailed_log_mode = fieldChecked("set-detailed-log");
         cfg.show_thumbnails = fieldChecked("set-thumbnails");
