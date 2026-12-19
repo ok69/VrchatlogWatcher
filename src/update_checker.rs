@@ -42,7 +42,7 @@ use crate::models::AppState;
 use crate::notifications::NotificationKind;
 use crate::rejected_events::{format_unix_local, now_unix};
 
-/// Current version of this binary (`Cargo.toml`, kept at 0.1.0).
+/// Current version of this binary (from `Cargo.toml`).
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// GitHub API base URL. The repo is fixed: ok69/VrchatlogWatcher.

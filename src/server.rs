@@ -1620,7 +1620,7 @@ mod tests {
         assert_eq!(status["current_video"], serde_json::Value::Null);
         assert_eq!(status["config_generation"], 1);
         assert_eq!(status["config_error"], serde_json::Value::Null);
-        assert_eq!(status["version"], "0.1.0");
+        assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
 
         let cfg: serde_json::Value = client
             .get(format!("http://{addr}/api/config"))

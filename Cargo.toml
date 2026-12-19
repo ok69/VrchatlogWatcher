@@ -1,6 +1,6 @@
 [package]
 name = "vrchat-url-relay"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "VRChat log-watching browser auto-launcher and single-tab URL relay"
 
