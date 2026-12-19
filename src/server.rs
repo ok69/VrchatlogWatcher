@@ -2079,8 +2079,15 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(status["autostart_enabled"], false);
-        assert_eq!(status["autostart_path_mismatch"], false);
+        // These fields read shared HKCU state on Windows. Its value can
+        // change while autostart_endpoints exercises the real Run key.
+        if cfg!(windows) {
+            assert!(status["autostart_enabled"].is_boolean());
+            assert!(status["autostart_path_mismatch"].is_boolean());
+        } else {
+            assert_eq!(status["autostart_enabled"], false);
+            assert_eq!(status["autostart_path_mismatch"], false);
+        }
         assert_eq!(status["config_path"], "/tmp/fake/config.json");
         assert_eq!(status["history_path"], "/tmp/fake/history.json");
 
