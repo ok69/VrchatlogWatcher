@@ -702,7 +702,7 @@ mod tests {
             concat!(
                 "2026.12.14 21:09:00 Debug - [Behaviour] Entering Room: バーチャル六畳半\n",
                 "2026.12.14 21:10:00 Debug - [Video Playback] Attempting to resolve URL 'https://www.youtube.com/live/-xdrmJNqlWU'\n",
-                "2026.12.14 21:10:12 Debug - [AVProVideo] Using playback path: MF-MediaEngine-Hardware\n"
+                "2026.12.14 21:10:12 Debug - [iwaSync3] The video has started playing.\n"
             ),
         )
         .unwrap();
@@ -947,7 +947,7 @@ mod tests {
             "2026.12.14 20:00:00 Debug - [Video Playback] Attempting to resolve URL 'https://youtu.be/x'",
             "2026.12.14 20:00:00 Debug - [Video Playback] Resolving URL \"https://tver.jp/ep1\"",
             "2026.12.14 20:00:00 Debug - [Behaviour] Entering Room: World",
-            "2026.12.14 20:00:00 Debug - [AVProVideo] Using playback path: MF",
+            "2026.12.14 20:00:00 Debug - [iwaSync3] The video has started playing.",
             "2026.12.14 20:00:00 Error - [AVProVideo] Error: Loading failed.",
             "2026.12.14 20:00:00 Debug - [Video Playback] ERROR: broken",
             "2026.12.14 20:00:00 Debug - yt-dlp NativeProcess.HasExited: process exited with code 1",
@@ -1074,7 +1074,7 @@ mod tests {
             &log_path,
             concat!(
                 "2026.12.14 20:01:00 Debug - [Video Playback] Attempting to resolve URL 'https://youtu.be/first1'\n",
-                "2026.12.14 20:01:05 Debug - [AVProVideo] Using playback path: MF\n",
+                "2026.12.14 20:01:05 Debug - [iwaSync3] The video has started playing.\n",
             ),
         )
         .unwrap();

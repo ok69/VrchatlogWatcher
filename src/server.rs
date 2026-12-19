@@ -1257,10 +1257,13 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let _guard = ClientCountGuard::new(state.clone());
     let mut rx = state.tx.subscribe();
     let mut status_rx = state.status_tx.subscribe();
-    let mut ui_rx = state.ui_tx.subscribe();
+    // Subscribe and take a queued command atomically with respect to dispatch.
+    let (mut ui_rx, pending) = {
+        let mut slot = state.pending_fallback.lock().await;
+        (state.ui_tx.subscribe(), slot.take())
+    };
 
-    // Replay the latest event on connect so the very first browser launch does not
-    // miss the URL that triggered opening the relay tab.
+    // Replay data for display only. Never replay a consumed navigation.
     let latest = { state.latest_event.read().await.clone() };
     if let Some(event) = latest {
         if let Ok(payload) = serde_json::to_string(&event) {
@@ -1275,6 +1278,22 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         if let Ok(payload) = serde_json::to_string(&st) {
             if socket.send(Message::Text(payload)).await.is_err() {
                 return;
+            }
+        }
+    }
+
+    if let Some((since, msg)) = pending {
+        if let RelayUiMessage::PlaybackFallback { event, .. } = &msg {
+            if since.elapsed() <= crate::PLAYBACK_WINDOW
+                && state.monitoring_active.load(Ordering::SeqCst)
+                && state.latest_event.read().await.as_ref() == Some(event)
+                && crate::url_filter::validate_url(&event.url, &*state.allowed_domains.read().await).is_ok()
+            {
+                if let Ok(payload) = serde_json::to_string(&msg) {
+                    if socket.send(Message::Text(payload)).await.is_err() {
+                        return;
+                    }
+                }
             }
         }
     }

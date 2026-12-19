@@ -20,11 +20,8 @@ pub fn detect_playback_outcome(line: &str) -> Option<PlaybackOutcome> {
         return None;
     }
 
-    // Failure indicators across VRChat yt-dlp, AVProVideo, ProTV, and iwaSync3.
-    if (line.contains("yt-dlp")
-        && line.contains("NativeProcess.HasExited: process exited with code ")
-        && !line.contains("process exited with code 0,"))
-        || line.contains("[Video Playback] ERROR:")
+    // Resolver diagnostics alone do not establish a player failure.
+    if line.contains("[Video Playback] ERROR:")
         || line.contains("[AVProVideo] Error: Loading failed")
         || line.contains("Video Error: PlayerError")
         || line.contains("_TvVideoPlayerError")
@@ -34,25 +31,16 @@ pub fn detect_playback_outcome(line: &str) -> Option<PlaybackOutcome> {
         return Some(PlaybackOutcome::Failed);
     }
 
-    // Success indicators across AVProVideo, ProTV, iwaSync3, and yt-dlp URL resolution.
-    if line.contains("[AVProVideo] Using playback path:")
-        || (line.contains("TVManager")
-            && (line.contains("Media starting playing.")
-                || line.contains("_TvMediaReady")
-                || line.contains("_TvPlay")
-                || line.contains("Now Playing:")))
+    // Resolution, backend selection and readiness precede actual playback.
+    if (line.contains("TVManager")
+        && (line.contains("Media starting playing.") || line.contains("Now Playing:")))
         || (line.contains("iwaSync3")
             && (line.contains("The video has started playing.")
-                || line.contains("The video is ready.")
-                || line.contains("Emit event of video start.")
-                || line.contains("Emit event of video ready.")))
+                || line.contains("Emit event of video start.")))
     {
         return Some(PlaybackOutcome::Succeeded);
     }
-
-    // VRChat logs `[Video Playback] URL '<orig>' resolved to '<resolved>'`.
-    // When yt-dlp fails, <orig> == <resolved>; when it succeeds for YouTube/HLS, they differ.
-    resolved_destination(line).map(|_| PlaybackOutcome::Succeeded)
+    None
 }
 
 fn resolved_destination(line: &str) -> Option<&str> {
@@ -417,7 +405,7 @@ mod tests {
             detect_playback_outcome(
                 "2026.12.14 23:14:05 Debug - [AVProVideo] Using playback path: MF-MediaEngine-Hardware (1920x1080@0.00)"
             ),
-            Some(PlaybackOutcome::Succeeded)
+            None
         );
         assert_eq!(
             detect_playback_outcome(
@@ -435,8 +423,12 @@ mod tests {
             detect_playback_outcome(
                 "2026.12.14 23:13:53 Debug - [Video Playback] URL 'https://www.youtube.com/live/abc' resolved to 'https://manifest.googlevideo.com/api/manifest/index.m3u8'"
             ),
-            Some(PlaybackOutcome::Succeeded)
+            None
         );
+        for line in ["[TVManager] _TvMediaReady", "[iwaSync3] The video is ready.",
+                     "[iwaSync3] Emit event of video ready.", "[TVManager] _TvPlay"] {
+            assert_eq!(detect_playback_outcome(line), None);
+        }
         // Same URL means yt-dlp fell back without resolving stream -> not treated as success
         assert_eq!(
             detect_playback_outcome(
@@ -449,7 +441,7 @@ mod tests {
             detect_playback_outcome(
                 "2026.12.14 23:02:09 Debug - NativeProcess.HasExited: process exited with code 1, took 4714 ms. Command line: C:/.../yt-dlp.exe (...)"
             ),
-            Some(PlaybackOutcome::Failed)
+            None
         );
         assert_eq!(
             detect_playback_outcome(

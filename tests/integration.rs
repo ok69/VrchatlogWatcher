@@ -153,7 +153,8 @@ fn spawn_child(dir: &PathBuf, config_path: &PathBuf) -> Child {
     let stdout_file = fs::File::create(dir.join("server-stdout.log")).unwrap();
     let stderr_file = fs::File::create(dir.join("server-stderr.log")).unwrap();
     // Cargo provides the exact target path, including the Windows .exe suffix.
-    let mut command = Command::new(env!("CARGO_BIN_EXE_vrchat-url-relay"));
+    let mut command = Command::new(std::env::var_os("WATCHER_TEST_EXE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_vrchat-url-relay").into()));
     #[cfg(windows)]
     command.env("APPDATA", dir);
     command
@@ -537,7 +538,7 @@ async fn playback_success_flips_status_to_playing() {
     })
     .await;
 
-    app.append_log("2026.12.15 00:00:03 Debug - [AVProVideo] Using playback path: MF-MediaEngine-Hardware (1920x1080@0.00)\n");
+    app.append_log("2026.12.15 00:00:03 Debug - [iwaSync3] The video has started playing.\n");
     app.wait_ws(Duration::from_secs(5), |v| is_status(v, "playing"))
         .await;
 
@@ -586,6 +587,40 @@ async fn playback_failure_flips_status_to_failed() {
 }
 
 #[tokio::test]
+async fn only_a_matching_failure_can_request_navigation() {
+    let mut app = TestApp::spawn("fallback", SEED_LOG).await;
+    app.connect_ws().await;
+    app.append_log(concat!(
+        "2026.12.15 00:00:01 Log - [AVProVideo] Opening https://youtu.be/one\n",
+        "2026.12.15 00:00:02 Log - [iwaSync3] The video has started playing.\n",
+        "2026.12.15 00:00:03 Error - [AVProVideo] Error: Loading failed.\n",
+        "2026.12.15 00:00:04 Log - [AVProVideo] Opening https://youtu.be/two\n",
+        "2026.12.15 00:00:05 Log - [iwaSync3] The video is ready.\n",
+        "2026.12.15 00:00:06 Error - [AVProVideo] Error: Loading failed. https://youtu.be/one\n",
+        "2026.12.15 00:00:07 Error - [AVProVideo] Error: Loading failed.\n",
+        "2026.12.15 00:01:05 Error - [AVProVideo] Error: Loading failed. https://youtu.be/two\n",
+    ));
+    let data = app.drain_ws(Duration::from_secs(2)).await;
+    assert!(data.iter().any(|v| is_status(v, "playing")));
+    assert!(data.iter().any(|v| is_url_event(v, "https://youtu.be/two")));
+    assert!(!data.iter().any(|v| v["kind"] == "playback_fallback" || is_status(v, "failed")));
+    app.append_log(concat!(
+        "2026.12.15 00:02:00 Log - [Video Playback] Attempting to resolve URL 'https://youtu.be/three'\n",
+        "2026.12.15 00:02:01 Log - [Video Playback] URL 'https://youtu.be/three' resolved to 'https://manifest.googlevideo.com/synthetic'\n",
+        "2026.12.15 00:02:02 Error - [AVProVideo] Error: Loading failed.\n",
+        "2026.12.15 00:02:03 Error - [AVProVideo] Error: Loading failed.\n",
+        "2026.12.15 00:02:04 Log - [AVProVideo] Opening https://denied.example/video\n",
+        "2026.12.15 00:02:05 Error - [AVProVideo] Error: Loading failed.\n",
+    ));
+    let data = app.drain_ws(Duration::from_secs(2)).await;
+    let requests: Vec<_> = data.iter().filter(|v| v["kind"] == "playback_fallback").collect();
+    assert_eq!(requests.len(), 1, "{data:?}");
+    assert_eq!(requests[0]["event"]["url"], "https://youtu.be/three");
+    assert!(!data.iter().any(|v| is_status(v, "playing")));
+    assert!(!app.opened_file.exists());
+}
+
+#[tokio::test]
 async fn no_ws_client_opens_relay_url_via_browser_command() {
     let app = TestApp::spawn("noclient", SEED_LOG).await;
     // Deliberately no WS client: the dispatcher must launch the relay page URL.
@@ -593,6 +628,9 @@ async fn no_ws_client_opens_relay_url_via_browser_command() {
         "2026.12.15 00:00:02 Log        -  [AVProVideo] Opening https://youtu.be/noclient1\n",
     );
 
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!app.opened_file.exists());
+    app.append_log("2026.12.15 00:00:03 Error - [AVProVideo] Error: Loading failed.\n");
     let expected = format!("http://127.0.0.1:{}/", app.port);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -663,7 +701,7 @@ async fn history_import_from_past_logs() {
     let seed = concat!(
         "2026.12.15 00:01:00 Debug - [Behaviour] Entering Room: Import World\n",
         "2026.12.15 00:01:05 Debug - [Video Playback] Attempting to resolve URL 'https://youtu.be/import123'\n",
-        "2026.12.15 00:01:10 Debug - [AVProVideo] Using playback path: MF-MediaEngine-Hardware\n",
+        "2026.12.15 00:01:10 Debug - [iwaSync3] The video has started playing.\n",
     );
     let app = TestApp::spawn("import", seed).await;
 
@@ -845,7 +883,7 @@ async fn history_import_is_idempotent_and_resumes_after_restart() {
     let seed = concat!(
         "2026.12.15 00:01:00 Debug - [Behaviour] Entering Room: Import World\n",
         "2026.12.15 00:01:05 Debug - [Video Playback] Attempting to resolve URL 'https://youtu.be/import1'\n",
-        "2026.12.15 00:01:10 Debug - [AVProVideo] Using playback path: MF-MediaEngine-Hardware\n",
+        "2026.12.15 00:01:10 Debug - [iwaSync3] The video has started playing.\n",
         "2026.12.15 00:02:00 Debug - [Video Playback] Attempting to resolve URL 'https://youtu.be/import2'\n",
         "2026.12.15 00:02:05 Debug - [AVProVideo] Error: Loading failed.\n",
     );

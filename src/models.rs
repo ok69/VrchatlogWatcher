@@ -24,7 +24,7 @@ pub enum RelayEvent {
         event: UrlDetectedEvent,
         world_name: Option<String>,
     },
-    PlaybackOutcome(PlaybackOutcome),
+    PlaybackOutcome(PlaybackOutcome, String),
     /// A URL rejected by the allow-list, kept as a rejected-domain event
     /// (DESIGN.md §5). The dispatcher records it, not the watcher, so
     /// file I/O and toasts stay out of the log-polling thread.
@@ -189,6 +189,8 @@ impl HistoryEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind")]
 pub enum RelayUiMessage {
+    #[serde(rename = "playback_fallback")]
+    PlaybackFallback { event: UrlDetectedEvent, allow_new: bool },
     #[serde(rename = "history_snapshot")]
     HistorySnapshot {
         detailed_log_mode: bool,
@@ -234,6 +236,8 @@ pub struct AppState {
     pub status_tx: broadcast::Sender<PlaybackStatusMessage>,
     pub ui_tx: broadcast::Sender<RelayUiMessage>,
     pub connected_clients: Arc<AtomicUsize>,
+    /// One-shot delivery when a failure launches the first management page.
+    pub pending_fallback: Arc<tokio::sync::Mutex<Option<(std::time::Instant, RelayUiMessage)>>>,
     pub latest_event: Arc<RwLock<Option<UrlDetectedEvent>>>,
     pub latest_status: Arc<RwLock<Option<PlaybackStatusMessage>>>,
     pub history: Arc<RwLock<VecDeque<HistoryEntry>>>,
@@ -318,6 +322,7 @@ impl AppState {
             status_tx,
             ui_tx,
             connected_clients: Arc::new(AtomicUsize::new(0)),
+            pending_fallback: Default::default(),
             latest_event: Arc::new(RwLock::new(None)),
             latest_status: Arc::new(RwLock::new(None)),
             history: Arc::new(RwLock::new(VecDeque::new())),
