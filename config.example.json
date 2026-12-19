@@ -16,6 +16,7 @@
   "tab_control_mode": "local_relay",
   "local_server_port": 8765,
   "cdp_endpoint": "http://127.0.0.1:9222",
+  "open_on_success": false,
   "auto_mute_browser": true,
   "detailed_log_mode": false,
   "show_thumbnails": false,

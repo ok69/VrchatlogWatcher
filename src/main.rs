@@ -1494,43 +1494,47 @@ async fn run_dispatcher(
                                             .await;
                                     }
                                 }
-                                match mode {
-                                    TabControlMode::LocalRelay => {
-                                        // At most one automatic launch per session, even
-                                        // if the management page loses its WS connection.
-                                        let first = std::mem::take(&mut allow_new);
-                                        let msg = RelayUiMessage::PlaybackFallback {
-                                            event,
-                                            allow_new: first,
-                                        };
-                                        let mut slot = state.pending_fallback.lock().await;
-                                        if let Err(err) = state.ui_tx.send(msg) {
-                                            *slot = Some((started, err.0));
-                                            drop(slot);
-                                            if first {
-                                                let relay_url = format!(
-                                                    "http://127.0.0.1:{}/",
-                                                    live_config.local_server_port
-                                                );
-                                                if let Err(err) = browser::open_url(
-                                                    &live_config.browser_command, &relay_url,
-                                                ) {
-                                                    error!("{err}");
-                                                }
+                            }
+                        }
+
+                        // A correlated terminal result requests at most one navigation.
+                        if outcome == PlaybackOutcome::Failed || live_config.open_on_success {
+                            match mode {
+                                TabControlMode::LocalRelay => {
+                                    // At most one automatic launch per session, even
+                                    // if the management page loses its WS connection.
+                                    let first = std::mem::take(&mut allow_new);
+                                    let msg = RelayUiMessage::PlaybackFallback {
+                                        event,
+                                        allow_new: first,
+                                    };
+                                    let mut slot = state.pending_fallback.lock().await;
+                                    if let Err(err) = state.ui_tx.send(msg) {
+                                        *slot = Some((started, err.0));
+                                        drop(slot);
+                                        if first {
+                                            let relay_url = format!(
+                                                "http://127.0.0.1:{}/",
+                                                live_config.local_server_port
+                                            );
+                                            if let Err(err) = browser::open_url(
+                                                &live_config.browser_command, &relay_url,
+                                            ) {
+                                                error!("{err}");
                                             }
                                         }
                                     }
-                                    TabControlMode::Cdp => {
-                                        if let Err(err) = cdp.navigate(&event.url).await {
-                                            error!("CDP navigation failed: {err}");
-                                        }
+                                }
+                                TabControlMode::Cdp => {
+                                    if let Err(err) = cdp.navigate(&event.url).await {
+                                        error!("CDP navigation failed: {err}");
                                     }
-                                    TabControlMode::NewTab => {
-                                        if let Err(err) =
-                                            browser::open_url(&live_config.browser_command, &event.url)
-                                        {
-                                            error!("{err}");
-                                        }
+                                }
+                                TabControlMode::NewTab => {
+                                    if let Err(err) =
+                                        browser::open_url(&live_config.browser_command, &event.url)
+                                    {
+                                        error!("{err}");
                                     }
                                 }
                             }
