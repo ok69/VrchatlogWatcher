@@ -1234,3 +1234,129 @@ async fn thumbnail_and_detail_preferences_persist_independently() {
     assert_eq!(cfg["config"]["detailed_log_mode"], true);
     assert_eq!(cfg["config"]["show_thumbnails"], false);
 }
+
+async fn socket_barrier(ws: &mut WsStream) -> Vec<Value> {
+    // A ping follows the preceding ready/result text on the same connection.
+    // Wait for the matching pong instead of guessing a registration delay.
+    ws.send(Message::Ping(vec![0x71])).await.unwrap();
+    timeout(Duration::from_secs(5), async {
+        let mut values = Vec::new();
+        loop {
+            match ws.next().await.unwrap().unwrap() {
+                Message::Pong(bytes) if bytes == vec![0x71] => return values,
+                Message::Text(text) => values.push(serde_json::from_str(&text).unwrap()),
+                Message::Close(_) => panic!("socket closed before barrier"),
+                _ => {}
+            }
+        }
+    }).await.expect("socket barrier timed out")
+}
+
+async fn ready_socket(app: &TestApp, has_target: bool, manual: bool) -> WsStream {
+    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{}/ws", app.port)).await.unwrap();
+    ws.send(Message::Text(serde_json::json!({
+        "kind": "driver_ready", "has_target": has_target, "manual": manual,
+        "csrf": app.csrf_token().await
+    }).to_string())).await.unwrap();
+    let values = socket_barrier(&mut ws).await;
+    assert!(!values.iter().any(|v| v["kind"] == "playback_fallback"), "{values:?}");
+    ws
+}
+
+async fn wait_socket_value(ws: &mut WsStream, pred: impl Fn(&Value) -> bool) -> Value {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if pred(&value) { return value; }
+            }
+        }
+    }).await.expect("socket event timed out")
+}
+
+async fn assert_no_fallback(ws: &mut WsStream) {
+    let values = socket_barrier(ws).await;
+    assert!(!values.iter().any(|v| v["kind"] == "playback_fallback"), "{values:?}");
+    // Give queued broadcasts a chance to arrive as well; the positive
+    // receipt on the other socket establishes that dispatch has started.
+    let unexpected = timeout(Duration::from_millis(400), async {
+        loop {
+            if let Message::Text(text) = ws.next().await.unwrap().unwrap() {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                if value["kind"] == "playback_fallback" { return value; }
+            }
+        }
+    }).await;
+    assert!(unexpected.is_err(), "unexpected navigation: {unexpected:?}");
+}
+
+fn append_attempt(app: &TestApp, index: usize, url: &str) {
+    let i = 1 + index * 3;
+    app.append_log(&format!(
+        "2026.12.15 00:00:{i:02} Log - [AVProVideo] Opening {url}\n2026.12.15 00:00:{:02} Error - [AVProVideo] Error: Loading failed. {url}\n2026.12.15 00:00:{:02} Log - Test boundary.\n",
+        i + 1, i + 2
+    ));
+}
+
+#[tokio::test]
+async fn two_live_sockets_reconnect_without_duplicate_navigation() {
+    let app = TestApp::spawn("multi_driver", SEED_LOG).await;
+    let mut a = ready_socket(&app, true, false).await;
+    let mut b = ready_socket(&app, false, false).await;
+
+    append_attempt(&app, 0, "https://youtu.be/driver01");
+    let first = wait_socket_value(&mut a, |v| v["kind"] == "playback_fallback").await;
+    assert_eq!(first["event"]["url"], "https://youtu.be/driver01");
+    assert_eq!(first["allow_new"], true);
+    assert_no_fallback(&mut b).await;
+    assert_no_fallback(&mut a).await;
+
+    // Lose A after the first send, before any result. B cannot replay it.
+    drop(a);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status: Value = app.http.get(format!("http://127.0.0.1:{}/api/status", app.port))
+            .send().await.unwrap().json().await.unwrap();
+        if status["connected_clients"] == 1 { break; }
+        assert!(tokio::time::Instant::now() < deadline, "A did not disconnect");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_no_fallback(&mut b).await;
+    let mut a = ready_socket(&app, true, false).await;
+    assert_no_fallback(&mut a).await;
+
+    // A reconnects with its (simulated) retained browser reference.
+    append_attempt(&app, 1, "https://youtu.be/driver02");
+    let second = wait_socket_value(&mut a, |v| v["kind"] == "playback_fallback").await;
+    assert_eq!(second["event"]["url"], "https://youtu.be/driver02");
+    assert_eq!(second["allow_new"], false);
+    assert_no_fallback(&mut b).await;
+    assert_no_fallback(&mut a).await;
+
+    let id = second["event"]["event_id"].as_str().unwrap();
+    b.send(Message::Text(serde_json::json!({
+        "kind":"playback_result", "event_id":id, "result":"popup_blocked"
+    }).to_string())).await.unwrap();
+    let values = socket_barrier(&mut b).await;
+    assert!(!values.iter().any(|v| v["kind"] == "snapshot" && v["result"] == "popup_blocked"));
+    a.send(Message::Text(serde_json::json!({
+        "kind":"playback_result", "event_id":id, "result":"navigation_requested"
+    }).to_string())).await.unwrap();
+    wait_socket_value(&mut b, |v| v["kind"] == "snapshot" && v["event_id"] == id
+        && v["result"] == "navigation_requested").await;
+
+    // Explicit manual selection has precedence over the retained reference.
+    b.send(Message::Text(serde_json::json!({
+        "kind":"driver_ready", "has_target":true, "manual":true,
+        "csrf":app.csrf_token().await
+    }).to_string())).await.unwrap();
+    let values = socket_barrier(&mut b).await;
+    assert!(!values.iter().any(|v| v["kind"] == "playback_fallback"));
+    append_attempt(&app, 2, "https://youtu.be/driver03");
+    let third = wait_socket_value(&mut b, |v| v["kind"] == "playback_fallback").await;
+    assert_eq!(third["event"]["url"], "https://youtu.be/driver03");
+    assert_eq!(third["allow_new"], false);
+    assert_no_fallback(&mut a).await;
+    assert_no_fallback(&mut b).await;
+    assert!(!app.opened_file.exists());
+}
