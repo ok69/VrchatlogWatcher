@@ -1,9 +1,12 @@
+use std::collections::HashSet;
+
 /// Controls muting/unmuting the browser's audio output on Windows via WASAPI.
 ///
 /// On non-Windows platforms, operations are safe no-ops returning `0`.
 pub struct BrowserAudioController {
     target_process_names: Vec<String>,
     last_applied_mute: Option<bool>,
+    sessions: SessionPolicy,
 }
 
 impl BrowserAudioController {
@@ -12,23 +15,33 @@ impl BrowserAudioController {
         Self {
             target_process_names,
             last_applied_mute: None,
+            sessions: SessionPolicy::default(),
         }
     }
 
-    /// Re-derives target process names from a new `browser_command`
-    /// (hot reload, DESIGN.md §7.2). The last applied mute state is kept,
-    /// so a browser muted before the change is still restored on shutdown.
     pub fn update_browser_command(&mut self, browser_command: &str) {
         self.target_process_names = resolve_target_browser_names(browser_command);
     }
 
-    /// Sets the mute state on all matching browser audio sessions.
-    /// Returns the number of updated audio sessions.
+    /// Start an attempt: follow-up passes touch only newly seen instances.
     pub fn set_muted(&mut self, muted: bool) -> Result<usize, String> {
-        let updated = apply_browser_mute(&self.target_process_names, muted)?;
-        self.last_applied_mute = Some(muted);
-        Ok(updated)
+        if muted {
+            self.sessions.seen.clear();
+        }
+        self.scan(muted)
     }
+
+    pub fn recheck(&mut self) -> Result<usize, String> {
+        self.scan(true)
+    }
+
+    fn scan(&mut self, muted: bool) -> Result<usize, String> {
+        let matched = apply_browser_mute(&self.target_process_names, muted, &mut self.sessions)?;
+        self.last_applied_mute = if matched > 0 { Some(muted) } else { None };
+        Ok(matched)
+    }
+
+    pub fn has_owned_sessions(&self) -> bool { !self.sessions.owned.is_empty() }
 
     pub fn last_applied_mute(&self) -> Option<bool> {
         self.last_applied_mute
@@ -36,6 +49,25 @@ impl BrowserAudioController {
 
     pub fn target_process_names(&self) -> &[String] {
         &self.target_process_names
+    }
+}
+
+#[derive(Default)]
+struct SessionPolicy {
+    seen: HashSet<String>,
+    owned: HashSet<String>,
+}
+
+impl SessionPolicy {
+    #[cfg(any(windows, test))]
+    fn visit(&mut self, id: String, current: bool, muted: bool, apply: impl FnOnce(bool) -> bool) {
+        if muted {
+            if self.seen.insert(id.clone()) && !current && apply(true) {
+                self.owned.insert(id);
+            }
+        } else if self.owned.contains(&id) && (!current || apply(false)) {
+            self.owned.remove(&id);
+        }
     }
 }
 
@@ -130,7 +162,7 @@ fn query_default_https_browser_exe() -> Option<String> {
 }
 
 #[cfg(windows)]
-fn apply_browser_mute(target_names: &[String], muted: bool) -> Result<usize, String> {
+fn apply_browser_mute(target_names: &[String], muted: bool, sessions: &mut SessionPolicy) -> Result<usize, String> {
     use windows::core::Interface;
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
     use windows::Win32::Media::Audio::{
@@ -139,7 +171,7 @@ fn apply_browser_mute(target_names: &[String], muted: bool) -> Result<usize, Str
         DEVICE_STATE_ACTIVE,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
 
     struct ComGuard(bool);
@@ -174,7 +206,8 @@ fn apply_browser_mute(target_names: &[String], muted: bool) -> Result<usize, Str
             .GetCount()
             .map_err(|e| format!("IMMDeviceCollection::GetCount failed: {e}"))?;
 
-        let mut updated_sessions = 0usize;
+        let mut matched_sessions = 0usize;
+        let mut enumerated = HashSet::new();
 
         for dev_idx in 0..device_count {
             let Ok(device): Result<IMMDevice, _> = collection.Item(dev_idx) else {
@@ -209,20 +242,31 @@ fn apply_browser_mute(target_names: &[String], muted: bool) -> Result<usize, Str
                 let Some(proc_name) = get_process_exe_name(pid) else {
                     continue;
                 };
-                if !target_names.iter().any(|t| t == &proc_name) {
+                if muted && !target_names.iter().any(|t| t == &proc_name) {
                     continue;
                 }
 
                 let Ok(volume) = control.cast::<ISimpleAudioVolume>() else {
                     continue;
                 };
-                if volume.SetMute(muted, std::ptr::null()).is_ok() {
-                    updated_sessions += 1;
-                }
+                let Ok(identifier) = control2.GetSessionInstanceIdentifier() else { continue };
+                let id = identifier.to_string();
+                CoTaskMemFree(Some(identifier.0.cast()));
+                let Ok(id) = id else { continue };
+                enumerated.insert(id.clone());
+                if !muted && !sessions.owned.contains(&id) { continue; }
+                let Ok(current) = volume.GetMute() else { continue };
+                matched_sessions += 1;
+                sessions.visit(id, current.as_bool(), muted, |new_state|
+                    volume.SetMute(new_state, std::ptr::null()).is_ok());
             }
         }
+        if !muted {
+            sessions.owned.retain(|id| enumerated.contains(id));
+            sessions.seen.clear();
+        }
 
-        Ok(updated_sessions)
+        Ok(matched_sessions)
     }
 }
 
@@ -264,7 +308,8 @@ fn get_process_exe_name(pid: u32) -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn apply_browser_mute(_target_names: &[String], _muted: bool) -> Result<usize, String> {
+fn apply_browser_mute(_target_names: &[String], _muted: bool, sessions: &mut SessionPolicy) -> Result<usize, String> {
+    sessions.owned.clear();
     Ok(0)
 }
 
@@ -292,15 +337,34 @@ mod tests {
     }
 
     #[test]
-    fn update_browser_command_recomputes_targets_keeping_mute_state() {
+    fn update_browser_command_recomputes_targets_without_claiming_empty_sessions() {
         let mut ctrl = BrowserAudioController::new(r"C:\Tools\MyBrowser.EXE");
         assert_eq!(ctrl.target_process_names(), ["mybrowser.exe"]);
-        // set_muted is a no-op returning 0 off Windows but records state.
+        // With no matching session, do not claim that the browser was muted.
         assert_eq!(ctrl.set_muted(true).unwrap(), 0);
-        assert_eq!(ctrl.last_applied_mute(), Some(true));
+        assert_eq!(ctrl.last_applied_mute(), None);
 
         ctrl.update_browser_command(r"C:\Tools\Other.EXE");
         assert_eq!(ctrl.target_process_names(), ["other.exe"]);
-        assert_eq!(ctrl.last_applied_mute(), Some(true));
+        assert_eq!(ctrl.last_applied_mute(), None);
     }
+    #[test]
+    fn rechecks_respect_manual_unmute_and_restore_only_owned_sessions() {
+        let mut p = SessionPolicy::default();
+        let mut operations = Vec::new();
+        for (id, current, mute) in [
+            ("initially-muted", true, true),
+            ("manual", false, true),
+            ("manual", false, true),  // User changed it after the first pass.
+            ("new", false, true),
+            ("initially-muted", true, false),
+            ("manual", false, false),
+            ("new", true, false),
+        ] {
+            p.visit(id.into(), current, mute, |m| { operations.push((id, m)); true });
+        }
+        assert_eq!(operations, [("manual", true), ("new", true), ("new", false)]);
+        assert!(p.owned.is_empty());
+    }
+
 }

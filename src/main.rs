@@ -2,6 +2,7 @@ mod app_state;
 mod audio_control;
 mod autostart;
 mod browser;
+mod relay_driver;
 mod cdp;
 mod config;
 mod config_service;
@@ -645,6 +646,7 @@ async fn handle_tray_commands(
             TrayCommand::ToggleMonitoring => {
                 let paused = state.monitoring_active.load(Ordering::SeqCst);
                 state.monitoring_active.store(!paused, Ordering::SeqCst);
+                if !paused { state.relay_drivers.lock().unwrap().pending = None; }
                 let _ = state.ui_tx.send(state.status_changed_message());
                 server::push_tray_status(state).await;
                 info!(
@@ -784,6 +786,7 @@ fn run_log_watcher_loop(
                     if config.log_dir != new_config.log_dir {
                         pending.clear();
                         waiting_since = None;
+                        if resolution.active.is_some() { let _ = event_tx.blocking_send(RelayEvent::InvalidatePlayback); }
                         resolution = Default::default();
                     }
                     apply_watcher_config(
@@ -878,6 +881,7 @@ struct PlaybackTracker {
     resolution: crate::url_filter::Resolution,
     active: Option<Attempt>,
     previous: Option<(Instant, i64)>,
+    recent: VecDeque<(Instant, String)>,
 }
 
 struct Attempt {
@@ -892,6 +896,8 @@ impl PlaybackTracker {
     fn invalidate(&mut self) {
         if let Some(old) = self.active.take() {
             self.previous = Some((old.started, old.timestamp));
+            self.recent.retain(|(at, _)| at.elapsed() <= PLAYBACK_WINDOW);
+            self.recent.push_back((old.started, old.event.url));
         }
     }
 
@@ -916,10 +922,13 @@ impl PlaybackTracker {
                 tagged = true;
             }
         }
-        if !tagged && self.previous.is_some_and(|(at, ts)| {
-            at.elapsed() <= PLAYBACK_WINDOW && timestamp - ts <= 60
-        }) {
-            return None;
+        let ambiguous = if tagged {
+            self.recent.iter().any(|(at, url)| at.elapsed() <= PLAYBACK_WINDOW && *url == a.event.url)
+        } else {
+            self.previous.is_some_and(|(at, ts)| at.elapsed() <= PLAYBACK_WINDOW && timestamp - ts <= 60)
+        };
+        if ambiguous {
+            return Some(RelayEvent::PlaybackUncertain(a.event.event_id.clone()?));
         }
         a.terminal = true;
         Some(RelayEvent::PlaybackOutcome(outcome, a.event.event_id.clone()?))
@@ -942,6 +951,12 @@ fn process_events(
     // own log timestamp against local wall-clock time.
     let now_naive = now_local_naive_secs();
     'events: for (index, event) in events.iter().enumerate() {
+        if tracker.active.as_ref().is_some_and(|a|
+            a.generation != event.generation || a.event.source_file != event.source_file)
+        {
+            *tracker = Default::default();
+            if event_tx.blocking_send(RelayEvent::InvalidatePlayback).is_err() { break 'events; }
+        }
         let header_ts = event
             .lines
             .first()
@@ -971,6 +986,7 @@ fn process_events(
             let parsed_ts = parse_vrchat_timestamp(&line.content);
 
             if let Some(room) = extract_entering_room(&line.content) {
+                if tracker.active.is_some() && event_tx.blocking_send(RelayEvent::InvalidatePlayback).is_err() { break 'events; }
                 *tracker = Default::default();
                 *current_world = Some(room);
             }
@@ -982,11 +998,6 @@ fn process_events(
                     raw_url = track_after(events, index).unwrap_or(raw_url);
                 }
                 let timestamp = parsed_ts.as_ref().or(header_ts.as_ref()).map(|t| t.1);
-                if tracker.active.as_ref().is_some_and(|a| a.event.url != raw_url
-                    || a.generation != event.generation || a.event.source_file != line.source_file)
-                {
-                    tracker.invalidate();
-                }
                 match validate_url(&raw_url, allowed_domains) {
                     Ok(valid_url) => {
                         let norm = normalize_url(&valid_url);
@@ -1017,14 +1028,21 @@ fn process_events(
                             continue;
                         }
 
-                        // Cooldown is keyed by content_key (§8), so spelling
-                        // variants of the same video share one window.
-                        if !debouncer.check_and_record(&norm.content_key, Instant::now()) {
-                            debug!(
-                                "Debounced duplicate content within cooldown: {} ({}:{})",
-                                norm.content_key, line.source_file, line.line_number
-                            );
+                        let started = Instant::now();
+                        let same_source_key = tracker.active.as_ref().filter(|a|
+                            a.generation == event.generation && a.event.source_file == line.source_file
+                            && normalize_url(&a.event.url).content_key == norm.content_key);
+                        if same_source_key.is_some_and(|a| !a.terminal && a.started.elapsed() <= PLAYBACK_WINDOW) {
                             continue;
+                        }
+                        let record_history = debouncer.check_and_record(&norm.content_key, started);
+                        if event.catch_up && !record_history {
+                            continue;
+                        }
+                        if !record_history && same_source_key.is_some()
+                            && !line.content.contains("Attempting to resolve URL")
+                        {
+                            continue; // A lone duplicate after terminal is not proof of a retry.
                         }
 
                         let detected = UrlDetectedEvent {
@@ -1045,7 +1063,7 @@ fn process_events(
                             tracker.active = Some(Attempt {
                                 event: detected.clone(),
                                 generation: event.generation,
-                                started: Instant::now(),
+                                started,
                                 timestamp,
                                 terminal: false,
                             });
@@ -1054,6 +1072,7 @@ fn process_events(
                             .blocking_send(RelayEvent::UrlDetected {
                                 event: detected,
                                 world_name: current_world.clone(),
+                                record_history, started,
                             })
                             .is_err()
                         {
@@ -1062,6 +1081,10 @@ fn process_events(
                         continue;
                     }
                     Err(reason) => {
+                        if tracker.active.is_some() {
+                            tracker.invalidate();
+                            if event_tx.blocking_send(RelayEvent::InvalidatePlayback).is_err() { break 'events; }
+                        }
                         // A domain rejection is kept as a rejected-domain
                         // event (§5.1) when it is eligible for one-click
                         // allow; other rejections stay a log warning only.
@@ -1116,14 +1139,18 @@ fn process_events(
     }
 }
 
-async fn publish_status(state: &AppState, status: &str, browser_muted: bool) {
+async fn publish_status(state: &AppState, status: &str, browser_muted: bool, audio: &str) {
     let msg = PlaybackStatusMessage {
         kind: "playback_status".to_string(),
         status: status.to_string(),
         browser_muted,
     };
     *state.latest_status.write().await = Some(msg.clone());
-    let _ = state.status_tx.send(msg);
+    let _ = state.status_tx.send(msg.clone());
+    let current = state.latest_event.read().await.clone();
+    if let Some(snapshot) = state.relay_drivers.lock().unwrap().display(current, msg, audio) {
+        let _ = state.ui_tx.send(snapshot);
+    }
     server::push_tray_status(state).await;
 }
 
@@ -1194,7 +1221,9 @@ async fn run_dispatcher(
     let mut last_url_at: Option<Instant> = None;
     let mut active_history_id: Option<u64> = None;
     let mut last_outcome: Option<PlaybackOutcome> = None;
-    let mut allow_new = true;
+    let mut relay_cooldown = relay_driver::RelayCooldown::default();
+    let mut previous_target = None;
+    let mut consecutive = false;
     let mut mute_rechecks: VecDeque<tokio::time::Instant> = VecDeque::new();
 
     // Shutdown signal (Ctrl+C, tray quit, POST /api/shutdown). The
@@ -1230,6 +1259,14 @@ async fn run_dispatcher(
                         if new_config.notifications.enabled && !live_config.notifications.enabled {
                             notifications::ensure_toast_registration();
                         }
+                        if (live_config.auto_mute_browser && !new_config.auto_mute_browser)
+                            || live_config.browser_command != new_config.browser_command
+                        {
+                            mute_rechecks.clear();
+                            if let Err(err) = audio.set_muted(false) {
+                                warn!("Could not restore browser audio: {err}");
+                            }
+                        }
                         apply_dispatcher_config(
                             &mut live_config,
                             &new_config,
@@ -1247,7 +1284,7 @@ async fn run_dispatcher(
                 };
 
                 match relay_event {
-                    RelayEvent::UrlDetected { event, world_name } => {
+                    RelayEvent::UrlDetected { event, world_name, record_history, started } => {
                         info!(
                             "Detected URL: {} [source={}:{}]",
                             event.url, event.source_file, event.line_number
@@ -1297,13 +1334,16 @@ async fn run_dispatcher(
                                 )
                                 .await;
                         }
-                        last_url_at = Some(Instant::now());
+                        last_url_at = Some(started);
+                        let key = normalize_url(&event.url).content_key;
+                        consecutive = previous_target.as_ref() == Some(&key);
+                        previous_target = Some(key);
                         last_outcome = None;
                         mute_rechecks.clear();
 
                         let current_muted = audio.last_applied_mute().unwrap_or(false);
                         let entry_id = state.next_history_id.fetch_add(1, Ordering::SeqCst);
-                        active_history_id = Some(entry_id);
+                        active_history_id = record_history.then_some(entry_id);
 
                         // The browser opens the original URL (event.url);
                         // the canonical URL is used for metadata and
@@ -1326,13 +1366,13 @@ async fn run_dispatcher(
                         // Computed before `entry` is moved into history.
                         let enrich_url = entry.metadata_url().to_string();
 
-                        *state.pending_fallback.lock().await = None;
+                        state.relay_drivers.lock().unwrap().pending = None;
                         *state.latest_event.write().await = Some(event.clone());
                         if mode == TabControlMode::LocalRelay {
                             let _ = state.tx.send(event);
-                            push_history_entry(&state, entry).await;
-                            publish_status(&state, "loading", current_muted).await;
-                            if live_config.detailed_log_mode {
+                            if record_history { push_history_entry(&state, entry).await; }
+                            publish_status(&state, "loading", current_muted, if current_muted { "mute_applied" } else { "" }).await;
+                            if record_history && live_config.detailed_log_mode {
                                 let st = state.clone();
                                 let target_url = enrich_url.clone();
                                 tokio::spawn(async move {
@@ -1341,12 +1381,20 @@ async fn run_dispatcher(
                             }
                         }
                     }
+                    RelayEvent::InvalidatePlayback => {
+                        state.relay_drivers.lock().unwrap().pending = None;
+                        last_url_at = None;
+                        last_outcome = None;
+                        active_history_id = None;
+                        previous_target = None;
+                        mute_rechecks.clear();
+                    }
                     RelayEvent::RejectedUrl {
                         url,
                         host,
                         world_name,
                     } => {
-                        *state.pending_fallback.lock().await = None;
+                        state.relay_drivers.lock().unwrap().pending = None;
                         // Record the rejection (§5.1): aggregate per host,
                         // persist, push the WS events, and toast unless the
                         // host is on the suppression list.
@@ -1395,6 +1443,14 @@ async fn run_dispatcher(
                             }
                         }
                     }
+                    RelayEvent::PlaybackUncertain(id) => {
+                        let latest = state.latest_event.read().await;
+                        if last_outcome.is_none() && latest.as_ref().and_then(|e| e.event_id.as_ref()) == Some(&id) {
+                            if let Some(snapshot) = state.relay_drivers.lock().unwrap().set_result(id, "ambiguous") {
+                                let _ = state.ui_tx.send(snapshot);
+                            }
+                        }
+                    }
                     RelayEvent::PlaybackOutcome(outcome, attempt_id) => {
                         let Some(started) = last_url_at else { continue };
                         if started.elapsed() > PLAYBACK_WINDOW || last_outcome.is_some()
@@ -1415,13 +1471,16 @@ async fn run_dispatcher(
                                 info!("VRChat playback succeeded");
 
                                 let mut muted = false;
+                                let mut audio_state = "off";
                                 if live_config.auto_mute_browser {
                                     match audio.set_muted(true) {
                                         Ok(count) => {
                                             info!("Muted browser audio ({count} session(s))");
-                                            muted = true;
+                                            muted = count > 0;
+                                            audio_state = if muted { "mute_applied" } else { "no_session" };
                                         }
                                         Err(err) => {
+                                            audio_state = "unknown";
                                             warn!("Failed to mute browser audio: {err}");
                                         }
                                     }
@@ -1432,7 +1491,7 @@ async fn run_dispatcher(
                                 }
 
                                 if mode == TabControlMode::LocalRelay {
-                                    publish_status(&state, "playing", muted).await;
+                                    publish_status(&state, "playing", muted, audio_state).await;
                                     if let Some(id) = active_history_id {
                                         update_history_playback_status(&state, id, "playing", muted)
                                             .await;
@@ -1488,7 +1547,7 @@ async fn run_dispatcher(
                                 }
 
                                 if mode == TabControlMode::LocalRelay {
-                                    publish_status(&state, "failed", false).await;
+                                    publish_status(&state, "failed", false, "").await;
                                     if let Some(id) = active_history_id {
                                         update_history_playback_status(&state, id, "failed", false)
                                             .await;
@@ -1498,30 +1557,26 @@ async fn run_dispatcher(
                         }
 
                         // A correlated terminal result requests at most one navigation.
-                        if outcome == PlaybackOutcome::Failed || live_config.open_on_success {
+                        let key = normalize_url(&event.url).content_key;
+                        if (outcome == PlaybackOutcome::Failed || live_config.open_on_success)
+                            && (mode == TabControlMode::LocalRelay || relay_cooldown.allows(&key, started, consecutive, Duration::from_secs(live_config.cooldown_sec)))
+                        {
+                            // At most one request per resolved attempt. The clock
+                            // is the detection/start time, not the later failure time.
+                            if mode != TabControlMode::LocalRelay { relay_cooldown.record(key, started); }
                             match mode {
                                 TabControlMode::LocalRelay => {
-                                    // At most one automatic launch per session, even
-                                    // if the management page loses its WS connection.
-                                    let first = std::mem::take(&mut allow_new);
-                                    let msg = RelayUiMessage::PlaybackFallback {
-                                        event,
-                                        allow_new: first,
-                                    };
-                                    let mut slot = state.pending_fallback.lock().await;
-                                    if let Err(err) = state.ui_tx.send(msg) {
-                                        *slot = Some((started, err.0));
-                                        drop(slot);
-                                        if first {
-                                            let relay_url = format!(
-                                                "http://127.0.0.1:{}/",
-                                                live_config.local_server_port
-                                            );
-                                            if let Err(err) = browser::open_url(
-                                                &live_config.browser_command, &relay_url,
-                                            ) {
-                                                error!("{err}");
-                                            }
+                                    let open_management = state.relay_drivers.lock().unwrap()
+                                        .request(relay_driver::Navigation { started, event, consecutive });
+                                    state.relay_wake.send_replace(());
+                                    if open_management {
+                                        let relay_url = format!(
+                                            "http://127.0.0.1:{}/", live_config.local_server_port
+                                        );
+                                        if let Err(err) = browser::open_url(
+                                            &live_config.browser_command, &relay_url,
+                                        ) {
+                                            error!("{err}");
                                         }
                                     }
                                 }
@@ -1549,7 +1604,7 @@ async fn run_dispatcher(
             }, if next_recheck.is_some() => {
                 mute_rechecks.pop_front();
                 if live_config.auto_mute_browser && last_outcome == Some(PlaybackOutcome::Succeeded) {
-                    if let Err(err) = audio.set_muted(true) {
+                    if let Err(err) = audio.recheck() {
                         debug!("Browser mute recheck failed: {err}");
                     }
                 }
@@ -1557,7 +1612,7 @@ async fn run_dispatcher(
         }
     }
 
-    if live_config.auto_mute_browser && audio.last_applied_mute() == Some(true) {
+    if audio.has_owned_sessions() {
         if let Err(err) = audio.set_muted(false) {
             warn!("Failed to restore browser unmute on shutdown: {err}");
         } else {

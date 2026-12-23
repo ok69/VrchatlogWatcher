@@ -7,7 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
-use tracing::{info, warn};
+use tracing::info;
 use url::Url;
 
 const CDP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -76,16 +76,9 @@ impl CdpController {
                     .clone()
                     .unwrap_or_else(|| format!("ws://{host}:{port}{base_path}/devtools/page/{tab_id}"));
 
-                match send_page_navigate(&ws_url, target_url).await {
-                    Ok(()) => {
-                        info!("CDP Page.navigate succeeded on tab {tab_id}: {target_url}");
-                        return Ok(());
-                    }
-                    Err(err) => {
-                        warn!("CDP Page.navigate failed on tab {tab_id} ({err}); opening new tab");
-                        self.managed_tab_id = None;
-                    }
-                }
+                send_page_navigate(&ws_url, target_url).await?;
+                info!("CDP accepted Page.navigate on tab {tab_id}: {target_url}");
+                return Ok(());
             } else {
                 self.managed_tab_id = None;
             }
@@ -173,16 +166,22 @@ async fn send_page_navigate(ws_url: &str, target_url: &str) -> Result<(), String
                             if let Some(err) = val.get("error") {
                                 return Err(format!("CDP error: {err}"));
                             }
-                            return Ok(());
+                            if let Some(err) = val.pointer("/result/errorText").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                                return Err(format!("CDP navigation error: {err}"));
+                            }
+                            if val.get("result").is_some_and(|result| result.is_object()) {
+                                return Ok(());
+                            }
+                            return Err("CDP navigation result unknown: malformed response".into());
                         }
                     }
                 }
                 Ok(WsMessage::Close(_)) => break,
                 Ok(_) => {}
-                Err(err) => return Err(format!("WebSocket read error: {err}")),
+                Err(err) => return Err(format!("CDP navigation result unknown: WebSocket read error: {err}")),
             }
         }
-        Ok(())
+        Err("CDP navigation result unknown: closed before matching response".into())
     })
     .await;
 
@@ -190,7 +189,7 @@ async fn send_page_navigate(ws_url: &str, target_url: &str) -> Result<(), String
 
     match wait_res {
         Ok(inner) => inner,
-        Err(_) => Err("Timed out waiting for CDP Page.navigate ack".to_string()),
+        Err(_) => Err("CDP navigation result unknown: timed out waiting for matching response".to_string()),
     }
 }
 
@@ -472,10 +471,15 @@ mod tests {
                             let val: serde_json::Value = serde_json::from_str(&txt).unwrap();
                             if val["method"] == "Page.navigate" {
                                 let url = val["params"]["url"].as_str().unwrap().to_string();
-                                st.navigated_urls.lock().unwrap().push(url);
-                                let _ = socket
-                                    .send(Message::Text(json!({ "id": 1, "result": {} }).to_string()))
-                                    .await;
+                                st.navigated_urls.lock().unwrap().push(url.clone());
+                                let response = match url.rsplit('/').next().unwrap_or_default() {
+                                    "closed" => return,
+                                    "wrong-id" => json!({ "id": 8, "result": {} }),
+                                    "error-text" => json!({ "id": 1, "result": { "errorText": "net::ERR_ABORTED" } }),
+                                    "error" => json!({ "id": 1, "error": { "message": "Rejected" } }),
+                                    _ => json!({ "id": 1, "result": {} }),
+                                };
+                                let _ = socket.send(Message::Text(response.to_string())).await;
                             }
                         }
                     })
@@ -496,6 +500,13 @@ mod tests {
             *mock.navigated_urls.lock().unwrap(),
             vec!["https://youtu.be/second".to_string()]
         );
+
+        for (case, needle) in [("closed", "unknown"), ("wrong-id", "unknown"),
+                               ("error-text", "ERR_ABORTED"), ("error", "Rejected")] {
+            let error = cdp.navigate(&format!("https://youtu.be/{case}")).await.unwrap_err();
+            assert!(error.contains(needle), "{error}");
+            assert_eq!(mock.created_urls.lock().unwrap().len(), 1);
+        }
 
         // Simulate user closing the tab -> next navigation creates a new tab
         *mock.has_tab.lock().unwrap() = false;

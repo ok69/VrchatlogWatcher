@@ -639,6 +639,7 @@
       <div id="current-url" class="url-box">待機中</div>
       <div id="current-meta" class="meta">受信時刻: -</div>
       <div id="playback-status" class="meta">音声の状態: 待機中</div>
+        <div id="relay-result" role="status"></div>
 
       <div class="actions">
         <button id="manual-open-btn" type="button" class="primary-btn" disabled>動画ページを開く</button>
@@ -939,7 +940,6 @@
 
       const TARGET_WINDOW = "vrchat_watch_target";
       let currentUrl = "";
-      let lastFallback = null;
       let detailedLogMode = false;
       let showThumbnails = false;
       const thumbnailToggle = document.getElementById("thumbnail-toggle");
@@ -2302,46 +2302,25 @@
         renderHistory();
       }
 
-      // Each management tab receives the same WS events. Only one document
-      // drives automatic navigation. Release on pagehide, including bfcache.
-      let drivesPlayback = false;
-      let releaseDriver;
-      let driverRequest;
-      function electDriver(manual = false) {
-        if (!navigator.locks) return;
-        driverRequest?.abort();
-        const request = new AbortController();
-        driverRequest = request;
-        // The tab where the user actually opened a player must own subsequent
-        // switches, even when a different management page was loaded first.
-        const options = manual ? { steal: true } : { signal: request.signal };
-        navigator.locks.request(TARGET_WINDOW, options, async () => {
-          if (request.signal.aborted) return;
-          drivesPlayback = true;
-          await new Promise(resolve => { releaseDriver = resolve; });
-        }).catch(err => {
-          if (request.signal.aborted) return;
-          drivesPlayback = false;
-          releaseDriver?.();
-          if (err.name === "AbortError") electDriver();
-          else console.error(err);
-        });
-      }
-      window.addEventListener("pagehide", () => {
-        drivesPlayback = false;
-        driverRequest?.abort();
-        releaseDriver?.();
-      });
-      window.addEventListener("pageshow", ev => { if (ev.persisted) electDriver(); });
-      electDriver();
-
       let videoWindow = null;
+      let relaySocket = null;
+      let relayRevision = -1;
+      let relaySnapshot = null;
+      let activeAttempt = null;
+      function reportDriver(manual = false) {
+        if (relaySocket?.readyState === WebSocket.OPEN) {
+          const hasTarget = !!videoWindow && !videoWindow.closed;
+          relaySocket.send(JSON.stringify({ kind: "driver_ready", has_target: hasTarget, manual, csrf: document.querySelector('meta[name="csrf-token"]').content }));
+        }
+      }
+      window.addEventListener("focus", () => reportDriver());
+
       function manualFallback() {
         popupWarning.textContent = "動画タブとの接続を確認できないため、自動で開きません。必要なら「動画ページを開く」を押してください。";
         popupWarning.classList.add("visible");
       }
       function navigateTarget(url, automatic = false, allowNew = false) {
-        if (!url) return;
+        if (!url) return "operation_failed";
         // Cross-site navigations may clear window.name. Keep the actual
         // WindowProxy while it is reachable, even when the name disappears.
         if (videoWindow && !videoWindow.closed) {
@@ -2349,30 +2328,36 @@
             videoWindow.location.href = url;
             try { videoWindow.focus(); } catch (_) {}
             popupWarning.classList.remove("visible");
-            return;
+            reportDriver(!automatic);
+            return "navigation_requested";
           } catch (_) {
             manualFallback();
-            return;
+            return "operation_failed";
           }
         }
         // A closed proxy can also mean opener isolation. Never replace it
         // automatically. The server remembers prior commands across reloads.
         try {
           if (automatic && (!allowNew || videoWindow || sessionStorage.getItem(TARGET_WINDOW))) {
-            return manualFallback();
+            manualFallback();
+            return "target_lost";
           }
           sessionStorage.setItem(TARGET_WINDOW, "1");
         } catch (_) {
-          if (automatic) return manualFallback();
+          if (automatic) { manualFallback(); return "target_lost"; }
         }
-        const win = window.open(url, TARGET_WINDOW);
+        let win;
+        try { win = window.open(url, TARGET_WINDOW); }
+        catch (_) { manualFallback(); return "operation_failed"; }
         videoWindow = win;
         if (!win || win.closed) {
           manualFallback();
+          return "popup_blocked";
         } else {
           popupWarning.classList.remove("visible");
-          if (!drivesPlayback) electDriver(true);
+          reportDriver(!automatic);
           try { win.focus(); } catch (_) {}
+          return "navigation_requested";
         }
       }
 
@@ -2391,10 +2376,36 @@
         }
       }
 
-      function handleEvent(ev) {
+      function renderRelaySnapshot() {
+        const text = {
+          navigation_requested: "ブラウザ: 切替を要求済み（再生は未確認）",
+          popup_blocked: "ブラウザ: ポップアップが拒否されました。「動画ページを開く」をお試しください。",
+          target_lost: "ブラウザ: 視聴タブを操作できません。「動画ページを開く」をお試しください。",
+          operation_failed: "ブラウザ: 切替操作に失敗しました。「動画ページを開く」をお試しください。",
+          result_unknown: "ブラウザ: 切替結果は未確認です。自動では再送しません。",
+          ambiguous: "ブラウザ: 失敗がどの再生試行か特定できないため、自動では切り替えません。",
+          cooldown: "ブラウザ: 同じ動画への連続切替を待機時間内のため見送りました。"
+        };
+        const active = relaySnapshot && relaySnapshot.event_id === activeAttempt;
+        const audio = active && relaySnapshot.audio === "no_session" ? "音声: 対象セッションなし" : "";
+        document.getElementById("relay-result").textContent = active
+          ? [text[relaySnapshot.result], audio].filter(Boolean).join(" / ") : "";
+      }
+
+      function handleEvent(ev, fromSnapshot = false) {
         if (!ev) return;
+        if (ev.kind === "snapshot") {
+          if (ev.revision > relayRevision) {
+            relayRevision = ev.revision;
+            relaySnapshot = ev;
+            if (ev.current?.event_id && activeAttempt !== ev.current.event_id) handleEvent(ev.current, true);
+            if (ev.playback) handlePlaybackStatus(ev.playback);
+            renderRelaySnapshot();
+          }
+          return;
+        }
         if (ev.kind === "playback_status") {
-          handlePlaybackStatus(ev);
+          if (!relaySnapshot) handlePlaybackStatus(ev);
           return;
         }
         if (ev.kind === "history_upsert") {
@@ -2429,14 +2440,16 @@
           return;
         }
         if (ev.kind === "playback_fallback") {
-          const event = ev.event;
-          if (!event?.event_id || event.event_id === lastFallback) return;
-          lastFallback = event.event_id;
-          if (drivesPlayback) navigateTarget(event.url, true, ev.allow_new === true);
-          else if (!navigator.locks) manualFallback();
+          if (ev.event?.event_id && relaySocket?.readyState === WebSocket.OPEN) {
+            const result = navigateTarget(ev.event.url, true, ev.allow_new === true);
+            relaySocket.send(JSON.stringify({ kind: "playback_result", event_id: ev.event.event_id, result }));
+          }
+          reportDriver();
           return;
         }
-        if (!ev.url) return;
+        if (!ev.url || (relaySnapshot && !fromSnapshot)) return;
+        activeAttempt = ev.event_id;
+        renderRelaySnapshot();
         const nowStr = new Date().toLocaleTimeString();
         currentUrl = ev.url;
         currentUrlEl.textContent = ev.url;
@@ -2543,8 +2556,12 @@
         const wsUrl = `${proto}//${location.host}/ws`;
         setStatus("", "準備中...");
 
-        const ws = new WebSocket(wsUrl);
+        const ws = relaySocket = new WebSocket(wsUrl);
         ws.onopen = function () {
+          relayRevision = -1;
+          relaySnapshot = null;
+          renderRelaySnapshot();
+          reportDriver();
           setStatus("connected", "準備OK（待機中）");
           loadInitialHistory();
           refreshHistorySettings();

@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
@@ -318,7 +318,10 @@ impl TestApp {
 
     async fn connect_ws(&mut self) {
         let url = format!("ws://127.0.0.1:{}/ws", self.port);
-        let (ws, _) = connect_async(&url).await.expect("ws connect");
+        let (mut ws, _) = connect_async(&url).await.expect("ws connect");
+        let csrf = self.csrf_token().await;
+        ws.send(Message::Text(serde_json::json!({"kind":"driver_ready","has_target":false,"csrf":csrf}).to_string()))
+            .await.expect("register driver");
         self.ws = Some(ws);
     }
 
@@ -609,14 +612,18 @@ async fn only_a_matching_failure_can_request_navigation() {
         "2026.12.15 00:02:01 Log - [Video Playback] URL 'https://youtu.be/three' resolved to 'https://manifest.googlevideo.com/synthetic'\n",
         "2026.12.15 00:02:02 Error - [AVProVideo] Error: Loading failed.\n",
         "2026.12.15 00:02:03 Error - [AVProVideo] Error: Loading failed.\n",
-        "2026.12.15 00:02:04 Log - [AVProVideo] Opening https://denied.example/video\n",
-        "2026.12.15 00:02:05 Error - [AVProVideo] Error: Loading failed.\n",
+        "2026.12.15 00:02:04 Log - Test log event boundary.\n",
     ));
     let data = app.drain_ws(Duration::from_secs(2)).await;
     let requests: Vec<_> = data.iter().filter(|v| v["kind"] == "playback_fallback").collect();
     assert_eq!(requests.len(), 1, "{data:?}");
     assert_eq!(requests[0]["event"]["url"], "https://youtu.be/three");
     assert!(!data.iter().any(|v| is_status(v, "playing")));
+    app.append_log(concat!(
+        "2026.12.15 00:02:05 Log - [AVProVideo] Opening https://denied.example/video\n",
+        "2026.12.15 00:02:06 Error - [AVProVideo] Error: Loading failed.\n",
+    ));
+    assert!(!app.drain_ws(Duration::from_millis(800)).await.iter().any(|v| v["kind"] == "playback_fallback"));
     assert!(!app.opened_file.exists());
 }
 
@@ -641,6 +648,12 @@ async fn opt_in_opens_a_confirmed_success_once_and_keeps_failure_fallback() {
     app.append_log(concat!(
         "2026.12.15 00:00:03 Log - [iwaSync3] The video has started playing.\n",
         "2026.12.15 00:00:04 Log - [iwaSync3] The video has started playing.\n",
+        "2026.12.15 00:00:05 Log - Test log event boundary.\n",
+    ));
+    let first = app.wait_ws(Duration::from_secs(5), |v| v["kind"] == "playback_fallback").await;
+    assert_eq!(first["event"]["url"], "https://youtu.be/optin");
+    assert_eq!(first["allow_new"], true);
+    app.append_log(concat!(
         "2026.12.15 00:00:05 Log - [AVProVideo] Opening https://denied.example/a\n",
         "2026.12.15 00:00:06 Log - [iwaSync3] The video has started playing.\n",
         "2026.12.15 00:00:07 Log - [AVProVideo] Opening https://youtu.be/failure\n",
@@ -649,12 +662,39 @@ async fn opt_in_opens_a_confirmed_success_once_and_keeps_failure_fallback() {
     ));
     let data = app.drain_ws(Duration::from_secs(3)).await;
     let requests: Vec<_> = data.iter().filter(|v| v["kind"] == "playback_fallback").collect();
-    assert!(data.iter().any(|v| is_status(v, "playing")), "{data:?}");
-    assert_eq!(requests.len(), 2, "{data:?}");
-    assert_eq!(requests[0]["event"]["url"], "https://youtu.be/optin");
-    assert_eq!(requests[0]["allow_new"], true);
-    assert_eq!(requests[1]["event"]["url"], "https://youtu.be/failure");
-    assert_eq!(requests[1]["allow_new"], false);
+    assert_eq!(requests.len(), 1, "{data:?}");
+    assert_eq!(requests[0]["event"]["url"], "https://youtu.be/failure");
+    assert_eq!(requests[0]["allow_new"], false);
+}
+
+#[tokio::test]
+async fn returning_to_a_routes_three_distinguishable_attempts_but_keeps_two_history_rows() {
+    let mut app = TestApp::spawn("return-to-a", SEED_LOG).await;
+    app.connect_ws().await;
+    let urls = ["https://youtu.be/alpha01", "https://youtu.be/beta02",
+                "https://www.youtube.com/watch?v=alpha01"];
+    for (index, url) in urls.iter().enumerate() {
+        let i = 1 + index * 3;
+        app.append_log(&format!(
+            "2026.12.15 00:00:{i:02} Log - [AVProVideo] Opening {url}\n2026.12.15 00:00:{:02} Error - [AVProVideo] Error: Loading failed. {url}\n2026.12.15 00:00:{:02} Log - Test boundary.\n",
+            i + 1, i + 2
+        ));
+        let request = app.wait_ws(Duration::from_secs(5), |v| v["kind"] == "playback_fallback").await;
+        assert_eq!(request["event"]["url"], *url);
+        assert_eq!(request["allow_new"], index == 0);
+    }
+    let history = app.wait_history(Duration::from_secs(5), |h| h["entries"].as_array().is_some_and(|e| e.len() == 2)).await;
+    assert_eq!(history["entries"].as_array().unwrap().len(), 2);
+
+    // The same raw URL no longer distinguishes the old and current attempts.
+    app.append_log(concat!(
+        "2026.12.15 00:00:10 Log - [AVProVideo] Opening https://youtu.be/beta02\n",
+        "2026.12.15 00:00:11 Error - [AVProVideo] Error: Loading failed. https://youtu.be/beta02\n",
+        "2026.12.15 00:00:12 Log - Test boundary.\n",
+    ));
+    let data = app.drain_ws(Duration::from_millis(1200)).await;
+    assert!(data.iter().any(|v| v["kind"] == "snapshot" && v["result"] == "ambiguous"), "{data:?}");
+    assert!(!data.iter().any(|v| v["kind"] == "playback_fallback"), "{data:?}");
 }
 
 #[tokio::test]

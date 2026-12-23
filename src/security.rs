@@ -197,6 +197,17 @@ pub async fn api_defense_middleware(
         .into_response();
     }
 
+    // WebSocket clients may now claim the navigation role. Do not accept
+    // browser handshakes from another Origin just because Upgrade uses GET.
+    if req.uri().path() == "/ws" {
+        if let Some(origin) = req.headers().get("origin") {
+            if !origin.to_str().ok().is_some_and(|value| defense.check_origin(Some(value))) {
+                return ApiError::forbidden("forbidden_origin", "Cross-origin WebSocket")
+                    .into_response();
+            }
+        }
+    }
+
     let method = req.method().clone();
     if method != Method::GET && method != Method::HEAD && method != Method::OPTIONS {
         let origin = req
