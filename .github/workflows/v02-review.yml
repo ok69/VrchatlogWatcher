@@ -1,0 +1,22 @@
+name: v0.2 review tests
+on:
+  push:
+    branches:
+      - grace/v02-video-relay
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+      - name: Actual headless browser relay client
+        run: |
+          node --version
+          node --experimental-websocket tests/relay_browser_smoke.mjs --transport-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --experimental-websocket tests/relay_browser_smoke.mjs

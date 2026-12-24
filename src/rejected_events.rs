@@ -609,7 +609,7 @@ mod tests {
         let dir = temp_dir("roundtrip");
         let path = dir.join("rejected_domains.json");
         let mut store = RejectedEventStore::new();
-        let t0 = 1797292800;
+        let t0 = now_unix();
         store
             .record("https://example.com/a", None, t0, display(t0))
             .unwrap();

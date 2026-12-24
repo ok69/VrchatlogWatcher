@@ -59,7 +59,7 @@ Windows版のビルドにはリソースコンパイラーも必要です。MSVC
 
 実行ファイルと同じディレクトリに `config.json` を配置します（初回起動時に自動生成されます）。`--config <パス>` で任意の設定ファイルパスも指定可能です。リポジトリの `config.example.json` を `config.json` としてコピーして使うこともできます。
 
-`browser_command` にはブラウザの実行ファイルパスを指定します。スペースを含むパスは引用符で囲めますし、引数付き（例: `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default`）でも指定できます。
+`browser_command` にはブラウザの実行ファイルパスを指定します。スペースを含むパスは引用符で囲めますし、引数付き（例: `"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default`）でも指定できます。 自動ミュートの対象は起動コマンドの実行ファイル名（例: `chrome.exe`）です。プロファイル単位には分離されず、同じ実行ファイル名の音声セッションはすべての有効な出力デバイスで対象になり得ます。
 
 ```json
 {

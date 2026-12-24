@@ -5,7 +5,12 @@
 単体,app_state::tests::save_and_load_round_trip,M03
 単体,audio_control::tests::explicit_browser_command_overrides_default_list,R07
 単体,audio_control::tests::extracts_lowercase_exe_name_from_windows_and_unix_paths,R07
-単体,audio_control::tests::update_browser_command_recomputes_targets_keeping_mute_state,R07
+単体,audio_control::tests::update_browser_command_recomputes_targets_without_claiming_empty_sessions,R07
+単体,audio_control::tests::quoted_browser_command_with_profile_resolves_only_program,R07
+単体,audio_control::tests::bare_browser_command_with_flag_resolves_only_program,R07
+単体,audio_control::tests::profile_path_argument_is_not_an_audio_target,R07
+単体,audio_control::tests::malformed_explicit_command_does_not_target_default_browsers,R07
+単体,audio_control::tests::blank_command_keeps_default_browser_targets,R07
 単体,autostart::tests::format_parse_round_trip,A01
 単体,autostart::tests::format_run_value_quotes_the_path,A01
 単体,autostart::tests::parse_run_value_strips_quotes_and_args,A01

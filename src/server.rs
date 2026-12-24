@@ -486,6 +486,7 @@ async fn pause_monitoring_handler(
     State(state): State<AppState>,
 ) -> Json<MonitoringApiResponse> {
     state.monitoring_active.store(false, Ordering::SeqCst);
+    state.relay_drivers.lock().unwrap().pending = None;
     let _ = state.ui_tx.send(state.status_changed_message());
     push_tray_status(&state).await;
     info!("Monitoring paused");
@@ -705,6 +706,7 @@ async fn allow_rejected_domain_handler(
                 .send(RelayEvent::UrlDetected {
                     event: url_event,
                     world_name: event.world_name.clone(),
+                    record_history: true, started: std::time::Instant::now(),
                 })
                 .await
                 .is_ok()
@@ -1233,18 +1235,22 @@ async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl
 
 struct ClientCountGuard {
     state: AppState,
+    id: usize,
 }
 
 impl ClientCountGuard {
     fn new(state: AppState) -> Self {
         let prev = state.connected_clients.fetch_add(1, Ordering::SeqCst);
         info!("WebSocket client connected (active={})", prev + 1);
-        Self { state }
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        Self { state, id: NEXT.fetch_add(1, Ordering::Relaxed) }
     }
 }
 
 impl Drop for ClientCountGuard {
     fn drop(&mut self) {
+        self.state.relay_drivers.lock().unwrap().remove(self.id);
+        self.state.relay_wake.send_replace(());
         let prev = self.state.connected_clients.fetch_sub(1, Ordering::SeqCst);
         info!(
             "WebSocket client disconnected (active={})",
@@ -1257,11 +1263,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     let _guard = ClientCountGuard::new(state.clone());
     let mut rx = state.tx.subscribe();
     let mut status_rx = state.status_tx.subscribe();
-    // Subscribe and take a queued command atomically with respect to dispatch.
-    let (mut ui_rx, pending) = {
-        let mut slot = state.pending_fallback.lock().await;
-        (state.ui_tx.subscribe(), slot.take())
-    };
+    let mut ui_rx = state.ui_tx.subscribe();
+    let mut nav_rx = state.relay_wake.subscribe();
 
     // Replay data for display only. Never replay a consumed navigation.
     let latest = { state.latest_event.read().await.clone() };
@@ -1282,20 +1285,38 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
         }
     }
 
-    if let Some((since, msg)) = pending {
-        if let RelayUiMessage::PlaybackFallback { event, .. } = &msg {
-            if since.elapsed() <= crate::PLAYBACK_WINDOW
-                && state.monitoring_active.load(Ordering::SeqCst)
-                && state.latest_event.read().await.as_ref() == Some(event)
-                && crate::url_filter::validate_url(&event.url, &*state.allowed_domains.read().await).is_ok()
-            {
-                if let Ok(payload) = serde_json::to_string(&msg) {
-                    if socket.send(Message::Text(payload)).await.is_err() {
-                        return;
-                    }
-                }
+    let snapshot = state.relay_drivers.lock().unwrap().snapshot();
+    if let Some(snapshot) = snapshot {
+        if let Ok(payload) = serde_json::to_string(&snapshot) {
+            if socket.send(Message::Text(payload)).await.is_err() {
+                return;
             }
         }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum PlaybackResult { NavigationRequested, PopupBlocked, TargetLost, OperationFailed }
+    impl PlaybackResult {
+        fn wire(&self) -> &'static str {
+            match self {
+                Self::NavigationRequested => "navigation_requested",
+                Self::PopupBlocked => "popup_blocked",
+                Self::TargetLost => "target_lost",
+                Self::OperationFailed => "operation_failed",
+            }
+        }
+    }
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum DriverMessage {
+        PlaybackResult { event_id: String, result: PlaybackResult },
+        DriverReady {
+            has_target: bool,
+            csrf: String,
+            #[serde(default)]
+            manual: bool,
+        },
     }
 
     loop {
@@ -1342,16 +1363,77 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                             }
                         }
                     }
-                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Lagged(_)) => {
+                        let snapshot = state.relay_drivers.lock().unwrap().snapshot();
+                        if let Some(snapshot) = snapshot {
+                            if let Ok(payload) = serde_json::to_string(&snapshot) {
+                                if socket.send(Message::Text(payload)).await.is_err() { break; }
+                            }
+                        }
+                    }
                     Err(RecvError::Closed) => break,
+                }
+            }
+            Ok(()) = nav_rx.changed() => {
+                let latest = state.latest_event.read().await;
+                let allowed = state.allowed_domains.read().await;
+                let candidate = {
+                    let mut drivers = state.relay_drivers.lock().unwrap();
+                    drivers.take(_guard.id).and_then(|nav| {
+                        if nav.started.elapsed() > crate::PLAYBACK_WINDOW
+                            || !state.monitoring_active.load(Ordering::SeqCst)
+                            || latest.as_ref() != Some(&nav.event)
+                            || crate::url_filter::validate_url(&nav.event.url, &allowed).is_err()
+                        {
+                            return None;
+                        }
+                        let id = nav.event.event_id.clone()?;
+                        if !drivers.permits(&nav, state.cooldown_sec.load(Ordering::SeqCst)) {
+                            if let Some(snapshot) = drivers.set_result(id, "cooldown") { let _ = state.ui_tx.send(snapshot); }
+                            return None;
+                        }
+                        drivers.record(&nav);
+                        let allow_new = drivers.begin_send(_guard.id, id.clone());
+                        if let Some(snapshot) = drivers.set_result(id, "result_unknown") { let _ = state.ui_tx.send(snapshot); }
+                        Some((nav, allow_new))
+                    })
+                };
+                drop(allowed);
+                drop(latest);
+                let Some((nav, allow_new)) = candidate else { continue };
+
+                let msg = RelayUiMessage::PlaybackFallback { event: nav.event, allow_new };
+                if let Ok(payload) = serde_json::to_string(&msg) {
+                    // Do not replay even when the write fails after starting.
+                    if socket.send(Message::Text(payload)).await.is_err() {
+                        break;
+                    }
                 }
             }
             incoming = socket.recv() => {
                 match incoming {
                     None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
-                    Some(Ok(_)) => {
-                        debug!("Ignoring incoming WebSocket message from relay client");
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str(&text) {
+                            Ok(DriverMessage::DriverReady { has_target, manual, csrf }) => {
+                                if csrf.as_str() != state.csrf_token.as_str() { continue; }
+                                state.relay_drivers.lock().unwrap().ready(_guard.id, has_target, manual);
+                                state.relay_wake.send_replace(());
+                            }
+                            Ok(DriverMessage::PlaybackResult { event_id, result }) => {
+                                let latest = state.latest_event.read().await;
+                                if latest.as_ref().and_then(|e| e.event_id.as_deref()) != Some(event_id.as_str()) {
+                                    continue;
+                                }
+                                let mut drivers = state.relay_drivers.lock().unwrap();
+                                if drivers.accept_result(_guard.id, &event_id) {
+                                    if let Some(snapshot) = drivers.set_result(event_id, result.wire()) { let _ = state.ui_tx.send(snapshot); }
+                                }
+                            }
+                            _ => {}
+                        }
                     }
+                    Some(Ok(_)) => {}
                 }
             }
         }
@@ -2206,7 +2288,7 @@ mod tests {
             .unwrap()
             .unwrap();
         match reprocessed {
-            RelayEvent::UrlDetected { event, world_name } => {
+            RelayEvent::UrlDetected { event, world_name, .. } => {
                 assert_eq!(event.url, "https://example.com/watch/1");
                 assert_eq!(event.source_file, "rejected-domains");
                 assert_eq!(world_name.as_deref(), Some("Test World"));
