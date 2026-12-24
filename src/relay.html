@@ -2387,7 +2387,12 @@
           cooldown: "ブラウザ: 同じ動画への連続切替を待機時間内のため見送りました。"
         };
         const active = relaySnapshot && relaySnapshot.event_id === activeAttempt;
-        const audio = active && relaySnapshot.audio === "no_session" ? "音声: 対象セッションなし" : "";
+        const audioText = {
+          no_session: "音声: 対象セッションなし",
+          unknown: "音声: ミュート状態を確認できません",
+          not_muted: "音声: ミュートされていない対象セッションがあります"
+        };
+        const audio = active ? audioText[relaySnapshot.audio] : "";
         document.getElementById("relay-result").textContent = active
           ? [text[relaySnapshot.result], audio].filter(Boolean).join(" / ") : "";
       }

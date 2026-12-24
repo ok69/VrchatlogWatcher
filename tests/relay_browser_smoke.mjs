@@ -230,6 +230,24 @@ async function main() {
     const pa=await until('A driver ready without target',()=>ui.peers[0] && ready(ui.peers[0],false,false) && ui.peers[0]);
     pa.send(snapshot(1,'a1',one));
     await until('A manual button',()=>c.eval(a,"!document.getElementById('manual-open-btn').disabled"));
+    // Simulated audio scan receipts prove the real page renders the latest
+    // state without claiming that this fixture has any WASAPI audio.
+    const audioSnapshot=(revision,audio,muted)=>({...snapshot(revision,'a1',one),audio,
+      playback:{kind:'playback_status',status:'playing',browser_muted:muted}});
+    const receipt=()=>c.eval(a,"[document.getElementById('relay-result').textContent,document.getElementById('playback-status').textContent]");
+    for(const [revision,audio,muted,message] of [
+      [2,'no_session',false,'音声: 対象セッションなし'],
+      [3,'unknown',false,'音声: ミュート状態を確認できません'],
+      [4,'mute_applied',true,''],
+      [5,'not_muted',false,'音声: ミュートされていない対象セッションがあります']
+    ]){
+      pa.send(audioSnapshot(revision,audio,muted));
+      await until('audio receipt '+audio,async()=>{
+        const [detail,playback]=await receipt();
+        return detail===message && playback.includes('VRChat 側で再生中') &&
+          playback.includes('ブラウザはミュート中')===muted;
+      });
+    }
     await c.click(a,'manual-open-btn');
     await until('A manual owns actual target',()=>ready(pa,true,true));
     const first=await until('first target browser page',async()=>(await c.targets()).find(t=>t.url===one));
@@ -242,13 +260,15 @@ async function main() {
     // Disconnect A without destroying its document or the actual video target.
     pa.socket.destroy();
     const reconnect=await until('A reconnect retained WindowProxy',()=>ui.peers[2] && ready(ui.peers[2],true,false) && ui.peers[2],12000);
-    reconnect.send(snapshot(2,'a2',two));
+    reconnect.send(snapshot(6,'a2',two));
     reconnect.send(snapshot(1,'stale',one));
+    reconnect.send(audioSnapshot(5,'unknown',false));
     await until('new snapshot text',()=>c.eval(a,`document.getElementById("current-url").textContent===${JSON.stringify(two)}`));
     reconnect.send(fallback('a2',two,false));
     assert.equal((await until('existing target navigation result',()=>outcome(reconnect,'a2'))).result,'navigation_requested');
     // Receiving this fallback result is a barrier after both ordered snapshots.
     assert.equal(await c.eval(a,'document.getElementById("current-url").textContent'),two);
+    assert(!(await receipt())[0].includes('ミュート状態を確認できません'));
     const second=await until('same target actually navigated',async()=>(await c.targets()).find(t=>t.url===two));
     assert.equal(second.targetId,first.targetId);
     assert.equal((await c.targets()).filter(t=>t.url.startsWith(media.origin)).length,1);
@@ -272,7 +292,7 @@ async function main() {
     assert.equal((await until('isolated target not replaced',()=>outcome(reconnect,'lost'))).result,'target_lost');
     assert.equal((await c.targets()).filter(t=>t.url.startsWith(media.origin)).length,1);
     // User manual recovery, then full management-page reload: no auto replay.
-    reconnect.send(snapshot(3,'a3',three));
+    reconnect.send(snapshot(7,'a3',three));
     await until('manual recovery URL',()=>c.eval(a,`document.getElementById("current-url").textContent===${JSON.stringify(three)}`));
     await c.click(a,'manual-open-btn');
     await until('manual recovery page',async()=>(await c.targets()).some(t=>t.url===three));
@@ -284,7 +304,7 @@ async function main() {
     assert((await c.targets()).filter(t=>t.url.startsWith(media.origin)).every(t=>priorIds.has(t.targetId)),
            'reload auto-created an unexpected target');
     assert.deepEqual(ui.errors,[]); assert.deepEqual(media.errors,[]); assert.deepEqual(c.exceptions,[]);
-    console.log('PASS: actual browser manual target, two management pages, reconnection retained WindowProxy, same target navigation, COOP loss, manual recovery, reload no automatic replacement; loopback fixtures only');
+    console.log('PASS: actual browser simulated audio receipt transitions, manual target, two management pages, reconnection retained WindowProxy, same target navigation, COOP loss, manual recovery, reload no automatic replacement; loopback fixtures only');
   } finally {
     if(browser){
       try {await browser.cdp.command('Browser.close');}catch{}

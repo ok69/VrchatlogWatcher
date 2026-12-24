@@ -1263,8 +1263,9 @@ async fn run_dispatcher(
                             || live_config.browser_command != new_config.browser_command
                         {
                             mute_rechecks.clear();
-                            if let Err(err) = audio.set_muted(false) {
-                                warn!("Could not restore browser audio: {err}");
+                            match audio.set_muted(false) {
+                                Ok(report) => info!("Browser restore on config change: {report:?}"),
+                                Err(err) => warn!("Could not restore browser audio: {err}"),
                             }
                         }
                         apply_dispatcher_config(
@@ -1371,7 +1372,7 @@ async fn run_dispatcher(
                         if mode == TabControlMode::LocalRelay {
                             let _ = state.tx.send(event);
                             if record_history { push_history_entry(&state, entry).await; }
-                            publish_status(&state, "loading", current_muted, if current_muted { "mute_applied" } else { "" }).await;
+                            publish_status(&state, "loading", current_muted, "").await;
                             if record_history && live_config.detailed_log_mode {
                                 let st = state.clone();
                                 let target_url = enrich_url.clone();
@@ -1474,10 +1475,9 @@ async fn run_dispatcher(
                                 let mut audio_state = "off";
                                 if live_config.auto_mute_browser {
                                     match audio.set_muted(true) {
-                                        Ok(count) => {
-                                            info!("Muted browser audio ({count} session(s))");
-                                            muted = count > 0;
-                                            audio_state = if muted { "mute_applied" } else { "no_session" };
+                                        Ok(report) => {
+                                            info!("Browser mute scan: {report:?}");
+                                            (muted, audio_state) = report.mute_status();
                                         }
                                         Err(err) => {
                                             audio_state = "unknown";
@@ -1537,8 +1537,11 @@ async fn run_dispatcher(
 
                                 if live_config.auto_mute_browser {
                                     match audio.set_muted(false) {
-                                        Ok(count) => {
-                                            info!("Unmuted browser audio ({count} session(s))");
+                                        Ok(report) => {
+                                            info!("Browser restore scan: {report:?}");
+                                            if report.failed > 0 {
+                                                warn!("Browser audio restore not confirmed for every matched session");
+                                            }
                                         }
                                         Err(err) => {
                                             warn!("Failed to unmute browser audio: {err}");
@@ -1603,9 +1606,32 @@ async fn run_dispatcher(
                 }
             }, if next_recheck.is_some() => {
                 mute_rechecks.pop_front();
-                if live_config.auto_mute_browser && last_outcome == Some(PlaybackOutcome::Succeeded) {
-                    if let Err(err) = audio.recheck() {
-                        debug!("Browser mute recheck failed: {err}");
+                if live_config.auto_mute_browser
+                    && last_outcome == Some(PlaybackOutcome::Succeeded)
+                    && state.monitoring_active.load(Ordering::SeqCst)
+                {
+                    let (muted, audio_state) = match audio.recheck() {
+                        Ok(report) => {
+                            info!("Browser mute recheck: {report:?}");
+                            report.mute_status()
+                        }
+                        Err(err) => {
+                            debug!("Browser mute recheck failed: {err}");
+                            (false, "unknown")
+                        }
+                    };
+                    // Only the current successful attempt owns these deadlines;
+                    // URL detection, invalidation, failure and relevant config
+                    // changes clear them in this same dispatcher.
+                    if mode == TabControlMode::LocalRelay {
+                        let changed = state.latest_status.read().await.as_ref()
+                            .is_none_or(|status| status.browser_muted != muted);
+                        publish_status(&state, "playing", muted, audio_state).await;
+                        if changed {
+                            if let Some(id) = active_history_id {
+                                update_history_playback_status(&state, id, "playing", muted).await;
+                            }
+                        }
                     }
                 }
             }
@@ -1613,10 +1639,9 @@ async fn run_dispatcher(
     }
 
     if audio.has_owned_sessions() {
-        if let Err(err) = audio.set_muted(false) {
-            warn!("Failed to restore browser unmute on shutdown: {err}");
-        } else {
-            info!("Restored browser audio (unmuted) on shutdown.");
+        match audio.set_muted(false) {
+            Ok(report) => info!("Browser restore on shutdown: {report:?}"),
+            Err(err) => warn!("Failed to restore browser unmute on shutdown: {err}"),
         }
     }
 }
