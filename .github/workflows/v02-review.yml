@@ -14,3 +14,9 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked
+      - name: Actual headless browser relay client
+        run: |
+          node --version
+          node --experimental-websocket tests/relay_browser_smoke.mjs --transport-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --experimental-websocket tests/relay_browser_smoke.mjs
