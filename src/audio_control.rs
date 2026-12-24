@@ -101,8 +101,14 @@ fn extract_exe_name(path_str: &str) -> Option<String> {
 }
 
 fn resolve_target_browser_names(browser_command: &str) -> Vec<String> {
-    if let Some(explicit) = extract_exe_name(browser_command) {
-        return vec![explicit];
+    let command = browser_command.trim();
+    if !command.is_empty() {
+        // Match the same executable the launcher uses, not its arguments.
+        // An invalid explicit command must not broaden the mute target list.
+        return crate::browser::split_command(command)
+            .and_then(|(program, _)| extract_exe_name(&program))
+            .into_iter()
+            .collect();
     }
 
     let mut names = Vec::new();
@@ -337,6 +343,46 @@ mod tests {
     }
 
     #[test]
+    fn quoted_browser_command_with_profile_resolves_only_program() {
+        assert_eq!(
+            resolve_target_browser_names(r#""C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory=Default"#),
+            ["chrome.exe"]
+        );
+    }
+
+    #[test]
+    fn bare_browser_command_with_flag_resolves_only_program() {
+        assert_eq!(resolve_target_browser_names("chrome.exe --new-window"), ["chrome.exe"]);
+    }
+
+    #[test]
+    fn profile_path_argument_is_not_an_audio_target() {
+        assert_eq!(
+            resolve_target_browser_names(r#""C:\Tools\Chrome.EXE" --user-data-dir="D:\Disposable\Watcher Profile""#),
+            ["chrome.exe"]
+        );
+        assert_eq!(
+            resolve_target_browser_names("'C:/Tools/My Browser.exe' --new-window"),
+            ["my browser.exe"]
+        );
+    }
+
+    #[test]
+    fn malformed_explicit_command_does_not_target_default_browsers() {
+        for command in [r#""C:\unclosed.exe"#, r#"chrome.exe "--unclosed"#, r#""""#, "'' --flag", r"C:\Tools\"] {
+            assert!(resolve_target_browser_names(command).is_empty(), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn blank_command_keeps_default_browser_targets() {
+        for command in ["", " \t\n"] {
+            let names = resolve_target_browser_names(command);
+            assert!(KNOWN_BROWSER_EXES.iter().all(|known| names.iter().any(|name| name == known)));
+        }
+    }
+
+    #[test]
     fn update_browser_command_recomputes_targets_without_claiming_empty_sessions() {
         let mut ctrl = BrowserAudioController::new(r"C:\Tools\MyBrowser.EXE");
         assert_eq!(ctrl.target_process_names(), ["mybrowser.exe"]);
@@ -344,7 +390,7 @@ mod tests {
         assert_eq!(ctrl.set_muted(true).unwrap(), 0);
         assert_eq!(ctrl.last_applied_mute(), None);
 
-        ctrl.update_browser_command(r"C:\Tools\Other.EXE");
+        ctrl.update_browser_command(r#""C:\Tools\Other.EXE" --profile-directory=Default"#);
         assert_eq!(ctrl.target_process_names(), ["other.exe"]);
         assert_eq!(ctrl.last_applied_mute(), None);
     }

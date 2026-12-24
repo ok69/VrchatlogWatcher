@@ -5,7 +5,7 @@ use url::Url;
 /// Splits a command line into program + arguments, honoring `"double quotes"`
 /// and `'single quotes'` so paths with spaces and extra flags both work.
 /// Returns `None` if quotes are unbalanced.
-fn split_command(cmd: &str) -> Option<(String, Vec<String>)> {
+pub(crate) fn split_command(cmd: &str) -> Option<(String, Vec<String>)> {
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
