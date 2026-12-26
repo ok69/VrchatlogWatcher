@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VRChat 動画自動オープン | ウィンドウ呼び出し</title>
+  <link rel="stylesheet" href="panel.css">
+  <script defer src="ovrt-helper.js"></script>
+  <script defer src="recall.js"></script>
+  <script defer src="panel.js"></script>
+</head>
+<body>
+<main>
+  <header><p class="eyebrow">VRChat 動画自動オープン</p><h1>ウィンドウを呼び出す</h1></header>
+  <p id="notice" role="status">OVR Toolkitへの接続待ち</p>
+  <section class="actions" aria-label="ウィンドウ呼び出し">
+    <div class="card"><button id="recall-management" class="primary" disabled>管理画面を呼ぶ</button><p id="state-management" class="state">未割当</p></div>
+    <div class="card"><button id="recall-video" class="primary" disabled>視聴窓を呼ぶ</button><p id="state-video" class="state">未割当</p></div>
+  </section>
+  <details id="setup" open>
+    <summary>初回のウィンドウ割当</summary>
+    <p class="hint">ブラウザで管理画面と視聴用ウィンドウを開き、別々のウィンドウを選びます。既存の再生はそのままです。</p>
+    <button id="refresh" disabled>ウィンドウ一覧を更新</button>
+    <label class="check"><input type="checkbox" id="confirm-capture"> 同じウィンドウの既存オーバーレイがないことを確認した</label>
+    <div class="fields">
+      <label for="select-management">管理画面</label>
+      <select id="select-management" disabled><option value="">選択してください</option></select>
+      <button id="bind-management" disabled>管理画面を割当</button>
+      <label for="select-video">視聴窓</label>
+      <select id="select-video" disabled><option value="">選択してください</option></select>
+      <button id="bind-video" disabled>視聴窓を割当</button>
+    </div>
+    <p class="hint">古い捕捉窓はOVR ToolkitのWindow Listで閉じてから再割当してください。アプリ再起動時に割当は保存されません。</p>
+    <p class="hint">シミュレーター：左右キーで項目移動、選択欄は上下キー、Enterで操作。</p>
+  </details>
+</main>
+</body></html>
