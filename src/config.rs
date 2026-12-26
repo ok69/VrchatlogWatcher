@@ -42,6 +42,7 @@ pub struct NotificationSettings {
     pub enabled: bool,
     pub video_changed: bool,
     pub playback_failed: bool,
+    pub ovr_toolkit_playback_failed: bool,
     pub rejected_domain: bool,
     pub update_available: bool,
     pub monitoring_error: bool,
@@ -55,6 +56,7 @@ impl Default for NotificationSettings {
             enabled: true,
             video_changed: false,
             playback_failed: true,
+            ovr_toolkit_playback_failed: false,
             rejected_domain: true,
             update_available: true,
             // DESIGN.md §6.1 lists 監視エラー ON; old configs without this
