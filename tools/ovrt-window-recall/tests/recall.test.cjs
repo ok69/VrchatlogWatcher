@@ -104,3 +104,15 @@ test('verified close releases its role but never recreates automatically',async(
  await r.bind('video',{handle:202,title:'Video A'}); r.overlayClosed(10);
  assert.equal(r.state('video'),null); assert.equal(f.calls.filter(c=>c[0]==='spawn').length,2);
 });
+test('a new role must not inherit an existing role whose overlay disappeared and UID was reused',async()=>{
+ const {f,r}=fixture();
+ await r.bind('management',{handle:101,title:'Watcher'});
+ // A close event can be missed; the fresh native list proves the old UID
+ // is absent. Simulate a new overlay reusing the same UID.
+ f.overlays=[];
+ await r.bind('video',{handle:202,title:'Video A'});
+ assert.equal(r.state('video').uid,10);
+ assert.equal(r.state('management'),null);
+ await assert.rejects(r.recall('management'),/未割当/);
+ assert.deepEqual(f.calls.filter(c=>c[0]==='bring'),[['bring',10],['bring',10]]);
+});

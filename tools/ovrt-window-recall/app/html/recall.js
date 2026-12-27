@@ -49,6 +49,9 @@
         if (!found) throw Error('対象が変わりました。一覧を更新してください');
         if (Object.values(this.slots).some(slot=>slot?.handle===found.handle)) throw Error('同じウィンドウは割当済みです');
         const before=ids(await this.api.overlays());
+        // A close event may be missed. Release only slots whose known UID
+        // is absent from this fresh list, before native spawn can reuse it.
+        this.clearMissing(before);
         // Before the first mutating API call, record ownership uncertainty.
         const slot={handle:found.handle,title:found.title,uid:null,status:'uncertain'};
         this.slots[role]=slot;
@@ -88,15 +91,18 @@
       if (!Number.isSafeInteger(closed)||closed<0) return;
       for(const role of Object.keys(this.slots)) if(this.slots[role]?.uid===closed) this.slots[role]=null;
     }
+    clearMissing(existing) {
+      for(const role of Object.keys(this.slots)){
+        const slot=this.slots[role];
+        if(slot && slot.uid!==null && !existing.has(slot.uid)) this.slots[role]=null;
+      }
+    }
     async reconcile() {
       if(this.busy) throw Error('処理中です');
       this.busy=true;
       try {
         const existing=ids(await this.api.overlays());
-        for(const role of Object.keys(this.slots)){
-          const slot=this.slots[role];
-          if(slot && slot.uid!==null && !existing.has(slot.uid)) this.slots[role]=null;
-        }
+        this.clearMissing(existing);
       } finally {this.busy=false;}
     }
   }
