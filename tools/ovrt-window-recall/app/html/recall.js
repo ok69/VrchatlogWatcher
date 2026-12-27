@@ -22,7 +22,13 @@
   }
   function ids(raw) {
     if (!Array.isArray(raw)) throw Error('オーバーレイ一覧を取得できません');
-    return new Set(raw.map(number).filter(n=>Number.isSafeInteger(n)&&n>=0));
+    const result = new Set();
+    for (const value of raw) {
+      const n = number(value);
+      if (!Number.isSafeInteger(n) || n<0) throw Error('オーバーレイ一覧を取得できません');
+      result.add(n);
+    }
+    return result;
   }
   const transform = role => ({
     posX:0,posY:1.4,posZ:1.0,rotX:0,rotY:0,rotZ:0,size:role==='video'?1.2:0.85,
