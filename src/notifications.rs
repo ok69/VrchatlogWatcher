@@ -244,7 +244,81 @@ impl Notifier {
         }
         let content = build_toast_text(kind, settings.show_title, title, body);
         let launch = kind.launch_arg();
-        send_toast_async(kind, target_key, content, launch);
+        if cfg!(windows) && use_ovrt(settings, kind) {
+            let target_key = target_key.to_string();
+            tokio::spawn(async move {
+                match send_ovrt_to(OVRT_ENDPOINT, OVRT_TIMEOUT).await {
+                    OvrtDelivery::Confirmed => tracing::info!("OVR Toolkit HUD notification confirmed"),
+                    // The handshake failed before a message could be sent.
+                    OvrtDelivery::Unavailable => {
+                        tracing::debug!("OVR Toolkit unavailable; using desktop notification");
+                        send_toast_async(kind, &target_key, content, launch);
+                    }
+                    // The HUD may already have been rendered. Never resend or
+                    // duplicate it through the desktop notification path.
+                    OvrtDelivery::Unconfirmed => tracing::warn!("OVR Toolkit HUD delivery unconfirmed; not retried"),
+                }
+            });
+        } else {
+            send_toast_async(kind, target_key, content, launch);
+        }
+    }
+}
+
+const OVRT_ENDPOINT: &str = "ws://127.0.0.1:11450/api";
+const OVRT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn use_ovrt(settings: &NotificationSettings, kind: NotificationKind) -> bool {
+    settings.enabled && settings.playback_failed && settings.ovr_toolkit_playback_failed
+        && kind == NotificationKind::PlaybackFailed
+}
+
+/// Only the generic failure message is sent to the optional local HUD.
+/// The API accepts a JSON string inside its outer JSON object. A tiny
+/// transparent PNG is supplied for its icon field (text-only notice).
+fn ovrt_payload() -> String {
+    let inner = serde_json::json!({
+        "title": APP_USER_MODEL_ID,
+        "body": NotificationKind::PlaybackFailed.generic_body(),
+        "icon": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII="
+    });
+    serde_json::json!({"messageType": "SendNotification", "json": inner.to_string()}).to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OvrtDelivery {
+    Unavailable,
+    Confirmed,
+    Unconfirmed,
+}
+
+async fn send_ovrt_to(endpoint: &str, limit: Duration) -> OvrtDelivery {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+    let Ok(mut request) = endpoint.into_client_request() else {
+        return OvrtDelivery::Unavailable;
+    };
+    request.headers_mut().insert("user-agent",
+        "VrchatlogWatcher/OVRToolkit".parse().expect("constant header"));
+    let Ok(Ok((mut ws, _))) =
+        tokio::time::timeout(limit, tokio_tungstenite::connect_async(request)).await
+    else {
+        return OvrtDelivery::Unavailable;
+    };
+    let ack = tokio::time::timeout(limit, async {
+        ws.send(Message::Text(ovrt_payload().into())).await.ok()?;
+        while let Some(Ok(message)) = ws.next().await {
+            match message {
+                Message::Text(text) => return Some(text == "Success"),
+                Message::Close(_) => return None,
+                _ => {}
+            }
+        }
+        None
+    }).await;
+    match ack {
+        Ok(Some(true)) => OvrtDelivery::Confirmed,
+        _ => OvrtDelivery::Unconfirmed,
     }
 }
 
@@ -522,6 +596,84 @@ mod tests {
 
     fn settings() -> NotificationSettings {
         NotificationSettings::default()
+    }
+
+    #[test]
+    fn ovrt_preference_is_opt_in_and_only_for_playback_failures() {
+        let mut s = settings();
+        assert!(!s.ovr_toolkit_playback_failed);
+        assert!(!use_ovrt(&s, NotificationKind::PlaybackFailed));
+        s.ovr_toolkit_playback_failed = true;
+        assert!(use_ovrt(&s, NotificationKind::PlaybackFailed));
+        for kind in [NotificationKind::VideoChanged, NotificationKind::RejectedDomain,
+                     NotificationKind::UpdateAvailable, NotificationKind::MonitoringError] {
+            assert!(!use_ovrt(&s, kind));
+        }
+        s.playback_failed = false;
+        assert!(!use_ovrt(&s, NotificationKind::PlaybackFailed));
+        s.playback_failed = true;
+        s.enabled = false;
+        assert!(!use_ovrt(&s, NotificationKind::PlaybackFailed));
+        let old: NotificationSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(!old.ovr_toolkit_playback_failed);
+    }
+
+    #[test]
+    fn ovrt_payload_matches_verified_protocol_without_url_or_title() {
+        let outer: serde_json::Value = serde_json::from_str(&ovrt_payload()).unwrap();
+        assert_eq!(outer["messageType"], "SendNotification");
+        let inner: serde_json::Value = serde_json::from_str(outer["json"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["title"], APP_USER_MODEL_ID);
+        assert_eq!(inner["body"], NotificationKind::PlaybackFailed.generic_body());
+        assert!(inner["icon"].is_string());
+        assert_eq!(inner.as_object().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn ovrt_transport_accepts_success_reply_once() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let request = ws.next().await.unwrap().unwrap();
+            assert_eq!(request, Message::Text(ovrt_payload().into()));
+            ws.send(Message::Text("Success".into())).await.unwrap();
+        });
+        assert_eq!(send_ovrt_to(&url, Duration::from_secs(1)).await, OvrtDelivery::Confirmed);
+        server.await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the installed, running OVR Toolkit; sends a real HUD notification"]
+    async fn ovrt_live_hud_smoke() {
+        assert_eq!(send_ovrt_to(OVRT_ENDPOINT, OVRT_TIMEOUT).await, OvrtDelivery::Confirmed);
+    }
+
+    #[tokio::test]
+    async fn ovrt_connection_failure_allows_desktop_fallback() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api", listener.local_addr().unwrap());
+        drop(listener);
+        assert_eq!(send_ovrt_to(&url, Duration::from_millis(200)).await, OvrtDelivery::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn ovrt_after_send_without_ack_is_not_retried_or_fallback() {
+        use futures_util::StreamExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/api", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            assert!(ws.next().await.unwrap().unwrap().is_text());
+            // Connection ended after accepting the message, but before acknowledgement.
+        });
+        assert_eq!(send_ovrt_to(&url, Duration::from_secs(1)).await, OvrtDelivery::Unconfirmed);
+        server.await.unwrap();
     }
 
     #[test]

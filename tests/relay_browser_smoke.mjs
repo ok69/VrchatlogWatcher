@@ -72,7 +72,14 @@ function peerFor(socket, head, errors) {
 }
 
 async function fixture(onlyTarget = false) {
-  const peers = [], errors = [], visits = [];
+  const peers = [], errors = [], visits = [], configWrites = [];
+  let generation = 1;
+  let config = onlyTarget ? null : JSON.parse(await readFile(path.join(root, 'config.example.json'), 'utf8'));
+  if (config) {
+    // The server fixture intentionally starts with a pre-OVR config.
+    delete config.notifications.ovr_toolkit_playback_failed;
+    config.notifications.monitoring_error = true;
+  }
   const html = onlyTarget ? '' : (await readFile(path.join(root, 'src', 'relay.html'), 'utf8')).replaceAll('__CSRF_TOKEN__', token);
   const server = createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -85,7 +92,27 @@ async function fixture(onlyTarget = false) {
     } else if (!onlyTarget && url.pathname === '/relay') {
       res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(html);
     } else if (!onlyTarget && url.pathname === '/api/history') json({entries:[], detailed_log_mode:false});
-    else if (!onlyTarget && url.pathname === '/api/config') json({config:{show_thumbnails:false,detailed_log_mode:false}});
+    else if (!onlyTarget && url.pathname === '/api/config') {
+      if (req.method === 'PUT') {
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => {
+          try {
+            const saved = JSON.parse(body);
+            assert.equal(saved.generation, generation);
+            assert.equal(typeof saved.notifications.ovr_toolkit_playback_failed, 'boolean');
+            configWrites.push(saved);
+            delete saved.generation;
+            config = saved;
+            json({config,generation:++generation,restart_required:false});
+          } catch (err) {
+            errors.push(String(err)); res.statusCode=400; json({error:{message:String(err)}});
+          }
+        });
+      } else json({config,generation});
+    }
+    else if (!onlyTarget && url.pathname === '/api/status') json({});
+    else if (!onlyTarget && url.pathname === '/api/autostart') json({supported:false,enabled:false});
     else if (!onlyTarget && url.pathname === '/api/rejected-domains') json({events:[]});
     else { res.statusCode = 404; res.end('No fixture route'); }
   });
@@ -97,7 +124,7 @@ async function fixture(onlyTarget = false) {
   });
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const origin = 'http://127.0.0.1:' + server.address().port;
-  return {origin, peers, errors, visits, async close() {
+  return {origin, peers, errors, visits, configWrites, async close() {
     for (const peer of peers) peer.socket.destroy();
     server.closeAllConnections();
     await new Promise(resolve => server.close(resolve));
@@ -228,6 +255,27 @@ async function main() {
     const a=await c.page();
     await c.command('Page.navigate',{url:ui.origin+'/relay?window=A'},a.sessionId);
     const pa=await until('A driver ready without target',()=>ui.peers[0] && ready(ui.peers[0],false,false) && ui.peers[0]);
+    // Real management-page settings: an older config defaults OFF,
+    // Save/Reload carries the opt-in ON, and a second Save turns it OFF.
+    await c.click(a,'tab-btn-settings');
+    await until('old settings loaded',()=>c.eval(a,"document.getElementById('settings-generation').textContent.includes('1')"));
+    const ovrtChecked=()=>c.eval(a,"document.getElementById('set-notif-ovr-toolkit').checked");
+    assert.equal(await ovrtChecked(),false);
+    await c.click(a,'set-notif-ovr-toolkit');
+    assert.equal(await ovrtChecked(),true);
+    await c.click(a,'settings-save-btn');
+    await until('OVRT option saved ON',()=>ui.configWrites.length===1 && ui.configWrites[0].notifications.ovr_toolkit_playback_failed===true);
+    await until('new generation loaded',()=>c.eval(a,"document.getElementById('settings-generation').textContent.includes('2')"));
+    await c.click(a,'set-notif-ovr-toolkit');
+    assert.equal(await ovrtChecked(),false);
+    await c.click(a,'settings-reload-btn');
+    await until('OVRT option read back ON',()=>ovrtChecked());
+    await c.click(a,'set-notif-ovr-toolkit');
+    await c.click(a,'settings-save-btn');
+    await until('OVRT option saved OFF',()=>ui.configWrites.length===2 && ui.configWrites[1].notifications.ovr_toolkit_playback_failed===false);
+    await until('second generation loaded',()=>c.eval(a,"document.getElementById('settings-generation').textContent.includes('3')"));
+    await c.click(a,'tab-btn-playback');
+    console.log('PASS: OVR Toolkit setting defaults OFF and saves ON/OFF through real page');
     pa.send(snapshot(1,'a1',one));
     await until('A manual button',()=>c.eval(a,"!document.getElementById('manual-open-btn').disabled"));
     // Simulated audio scan receipts prove the real page renders the latest

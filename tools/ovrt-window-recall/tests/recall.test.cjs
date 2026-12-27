@@ -116,3 +116,52 @@ test('a new role must not inherit an existing role whose overlay disappeared and
  await assert.rejects(r.recall('management'),/未割当/);
  assert.deepEqual(f.calls.filter(c=>c[0]==='bring'),[['bring',10],['bring',10]]);
 });
+
+test('malformed overlay IDs abort bind before spawning',async()=>{
+ for(const invalid of [null,true,false,'',' ','1.5',1.5,-1,'-1',{},Number.MAX_SAFE_INTEGER+1]){
+   const {f,api,r}=fixture();
+   api.overlays=async()=>[99,invalid];
+   await assert.rejects(r.bind('video',{handle:202,title:'Video A'}),/オーバーレイ一覧/);
+   assert.equal(r.state('video'),null);
+   assert.deepEqual(f.calls,[]);
+ }
+});
+test('malformed reconciliation retains known ownership and blocks a duplicate bind',async()=>{
+ const {f,api,r}=fixture();
+ await r.bind('video',{handle:202,title:'Video A'});
+ api.overlays=async()=>[null];
+ await assert.rejects(r.reconcile(),/オーバーレイ一覧/);
+ assert.equal(r.state('video').uid,10);
+ api.overlays=async()=>['10'];
+ await r.reconcile();
+ await assert.rejects(r.bind('video',{handle:202,title:'Video A'}),/割当済/);
+ assert.equal(f.calls.filter(c=>c[0]==='spawn').length,1);
+});
+test('zero and decimal-string overlay IDs remain valid',async()=>{
+ const {f,api,r}=fixture();
+ api.spawn=async()=>{f.overlays.push(0);return 0;};
+ await r.bind('video',{handle:202,title:'Video A'});
+ api.overlays=async()=>['0'];
+ await r.reconcile();
+ assert.equal(r.state('video').uid,0);
+ await r.recall('video');
+ assert.deepEqual(f.calls.at(-1),['bring',0]);
+});
+
+test('malformed list retains assignment; valid absence permits safe reuse by another role',async()=>{
+ const {f,api,r}=fixture();
+ await r.bind('management',{handle:101,title:'Watcher'});
+ const normalList=api.overlays;
+ api.overlays=async()=>[null];
+ await assert.rejects(r.bind('video',{handle:202,title:'Video A'}),/オーバーレイ一覧/);
+ assert.equal(r.state('management').uid,10);
+ assert.equal(r.state('video'),null);
+ assert.equal(f.calls.filter(c=>c[0]==='spawn').length,1);
+ api.overlays=normalList;
+ f.overlays=[];
+ await r.bind('video',{handle:202,title:'Video A'});
+ assert.equal(r.state('video').uid,10);
+ assert.equal(r.state('management'),null);
+ await assert.rejects(r.recall('management'),/未割当/);
+ assert.deepEqual(f.calls.filter(c=>c[0]==='bring'),[['bring',10],['bring',10]]);
+});

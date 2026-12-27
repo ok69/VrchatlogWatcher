@@ -835,6 +835,11 @@
           <label for="set-notif-playback-failed">再生失敗を通知</label>
         </div>
         <div class="check-row">
+          <input id="set-notif-ovr-toolkit" type="checkbox" />
+          <label for="set-notif-ovr-toolkit">再生失敗の通知先を OVR Toolkit にする（Windows）</label>
+        </div>
+        <div class="hint">VR内に失敗を通知します。動画名・URLは表示しません。OVR Toolkit 未接続時は通常のデスクトップ通知に戻ります。</div>
+        <div class="check-row">
           <input id="set-notif-rejected-domain" type="checkbox" />
           <label for="set-notif-rejected-domain">拒否ドメインを通知</label>
         </div>
@@ -1137,6 +1142,7 @@
         setFieldChecked("set-notif-enabled", n.enabled);
         setFieldChecked("set-notif-video-changed", n.video_changed);
         setFieldChecked("set-notif-playback-failed", n.playback_failed);
+        setFieldChecked("set-notif-ovr-toolkit", n.ovr_toolkit_playback_failed);
         setFieldChecked("set-notif-rejected-domain", n.rejected_domain);
         setFieldChecked("set-notif-update-available", n.update_available);
         setFieldChecked("set-notif-monitoring-error", n.monitoring_error);
@@ -1170,6 +1176,7 @@
           enabled: fieldChecked("set-notif-enabled"),
           video_changed: fieldChecked("set-notif-video-changed"),
           playback_failed: fieldChecked("set-notif-playback-failed"),
+          ovr_toolkit_playback_failed: fieldChecked("set-notif-ovr-toolkit"),
           rejected_domain: fieldChecked("set-notif-rejected-domain"),
           update_available: fieldChecked("set-notif-update-available"),
           monitoring_error: fieldChecked("set-notif-monitoring-error"),
