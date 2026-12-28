@@ -38,6 +38,7 @@
   class Recall {
     constructor(api) {
       this.api=api; this.slots={management:null,video:null}; this.busy=false;
+      this.closedWhileSpawning=null;
     }
     state(role) { return this.slots[role] && {...this.slots[role]}; }
     async exclusive(role,fn) {
@@ -62,7 +63,13 @@
         const slot={handle:found.handle,title:found.title,uid:null,status:'uncertain'};
         this.slots[role]=slot;
         try {
+          // Native close events and the spawn callback are independent.
+          // UID is unknown until the callback: remember intervening closes
+          // and never capture/bring a UID already reported closed.
+          this.closedWhileSpawning=new Set();
           const uid=number(await this.api.spawn(transform(role)));
+          if (this.closedWhileSpawning.has(uid)) throw Error('作成中にオーバーレイが閉じた可能性があります');
+          this.closedWhileSpawning=null;
           if (!Number.isSafeInteger(uid)||uid<0||before.has(uid)) throw Error('新規UIDを確認できません');
           slot.uid=uid;
           await this.api.capture(uid,found.handle);
@@ -74,6 +81,7 @@
           if (this.slots[role]!==slot) throw Error('呼び出し中にオーバーレイが閉じました');
           slot.status='ready'; return {...slot};
         } catch(e) {throw Error('作成結果不明。Window Listで旧オーバーレイを再確認してください: '+e.message);}
+        finally {this.closedWhileSpawning=null;}
       });
     }
     async recall(role) {
@@ -95,6 +103,7 @@
     overlayClosed(uid) {
       const closed=number(uid);
       if (!Number.isSafeInteger(closed)||closed<0) return;
+      this.closedWhileSpawning?.add(closed);
       for(const role of Object.keys(this.slots)) if(this.slots[role]?.uid===closed) this.slots[role]=null;
     }
     clearMissing(existing) {

@@ -71,7 +71,16 @@ for(const role of roles){
  }));
 }
 el('confirm-capture').addEventListener('change',update);
-window.addEventListener('overlay-closed',e=>{controller.overlayClosed(e.detail?.uid);update();});
+window.addEventListener('overlay-closed',e=>{
+ const assigned=roles.filter(role=>controller.state(role));
+ controller.overlayClosed(e.detail?.uid);
+ const closed=assigned.filter(role=>!controller.state(role));
+ if(closed.length){
+  el('setup').open=true;
+  notice(closed.map(role=>names[role]).join('・')+'のオーバーレイが閉じました。一覧を更新して再割当してください。');
+ }
+ update();
+});
 function onReady(){
  if(ready)return;
  ready=true; update();

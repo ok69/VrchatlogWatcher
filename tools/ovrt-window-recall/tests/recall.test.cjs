@@ -165,3 +165,46 @@ test('malformed list retains assignment; valid absence permits safe reuse by ano
  await assert.rejects(r.recall('management'),/未割当/);
  assert.deepEqual(f.calls.filter(c=>c[0]==='bring'),[['bring',10],['bring',10]]);
 });
+
+test('close before spawn acknowledgement must not capture or bring the returned UID',async()=>{
+ const {f,api,r}=fixture();
+ // The native API can emit a close event independently of its deferred
+ // creation callback. The old UID may now belong to another overlay.
+ api.spawn=async()=>{f.calls.push(['spawn']); f.overlays=[10]; r.overlayClosed(10); f.overlays=[10]; f.types[10]=2; return '10';};
+ let result;
+ try { await r.bind('video',{handle:202,title:'Video A'}); result='resolved'; }
+ catch(e) { result=e.message; }
+ assert.deepEqual(f.calls,[['spawn']], 'UID reported closed before acknowledgement must receive no mutating API calls');
+ assert.match(result,/作成結果不明/);
+ assert.equal(r.state('video').status,'uncertain');
+ await assert.rejects(r.bind('video',{handle:202,title:'Video A'}),/再確認/);
+ assert.deepEqual(f.calls,[['spawn']], 'uncertain ownership must block duplicate creation');
+});
+
+test('unrelated close before acknowledgement does not spoil a distinct returned UID',async()=>{
+ const {f,api,r}=fixture(); f.overlays=[99];
+ api.spawn=async()=>{f.calls.push(['spawn']); r.overlayClosed('99'); f.overlays=[10]; return 10;};
+ await r.bind('video',{handle:202,title:'Video A'});
+ assert.deepEqual(f.calls,[['spawn'],['capture',10,202],['bring',10]]);
+ assert.equal(r.state('video').status,'ready');
+});
+
+test('close after acknowledgement during capture still suppresses bring and releases only that role',async()=>{
+ const {f,api,r}=fixture();
+ await r.bind('management',{handle:101,title:'Watcher'});
+ const originalCapture=api.capture;
+ api.capture=async(id,handle)=>{
+   await originalCapture(id,handle);
+   f.overlays=f.overlays.filter(uid=>uid!==id);
+   r.overlayClosed(id);
+ };
+ await assert.rejects(r.bind('video',{handle:202,title:'Video A'}),/作成中にオーバーレイが閉じました/);
+ assert.equal(r.state('video'),null);
+ assert.equal(r.state('management').status,'ready');
+ assert.deepEqual(f.calls.filter(c=>c[0]==='bring'),[['bring',10]]);
+ api.capture=originalCapture;
+ await r.bind('video',{handle:202,title:'Video A'});
+ await r.recall('management');
+ assert.equal(r.state('video').status,'ready');
+ assert.deepEqual(f.calls.filter(c=>c[0]==='bring'),[['bring',10],['bring',11],['bring',10]]);
+});
