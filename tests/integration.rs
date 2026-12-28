@@ -627,6 +627,109 @@ async fn only_a_matching_failure_can_request_navigation() {
     assert!(!app.opened_file.exists());
 }
 
+// Synthetic-only scenario inspired by vrclog-adapters yamaplayer TestVideoError.
+// The input/delivery URL distinction and correlation rules are those of this project.
+const YAMA_NUMERIC_FAILURE: &str = concat!(
+    "2026.12.15 00:00:01 Log - [Video Playback] Attempting to resolve URL 'https://youtu.be/TESTVID0001'\n",
+    "2026.12.15 00:00:02 Log - [Video Playback] URL 'https://youtu.be/TESTVID0001' resolved to 'https://manifest.googlevideo.com/synthetic'\n",
+    "2026.12.15 00:00:03 Log - [AVProVideo] Opening https://manifest.googlevideo.com/synthetic\n",
+    "2026.12.15 00:00:04 Error - [YamaStream] [1] Video error: 500.\n",
+    "2026.12.15 00:00:05 Error - [YamaStream] [1] Video error: 500.\n",
+    "2026.12.15 00:00:06 Log - Synthetic event boundary.\n",
+);
+#[tokio::test]
+async fn yama_numeric_failure_live_recovers_original_url_once() {
+    let mut app = TestApp::spawn("yama-numeric-live", SEED_LOG).await;
+    app.connect_ws().await;
+    // Ensure the live WS subscription is established and the test is not a catch-up.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    app.append_log(YAMA_NUMERIC_FAILURE);
+    let data = app.drain_ws(Duration::from_secs(2)).await;
+    assert!(data.iter().any(|v| is_url_event(v, "https://youtu.be/TESTVID0001")), "source not detected: {data:?}");
+    assert!(!data.iter().any(|v| is_url_event(v, "https://manifest.googlevideo.com/synthetic")), "delivery URL leaked: {data:?}");
+    let requests: Vec<_> = data.iter().filter(|v| v["kind"] == "playback_fallback").collect();
+    let hist = app.history().await;
+    assert_eq!(requests.len(), 1, "expected one correlated fallback, got WS {data:?}; history {hist}");
+    assert_eq!(requests[0]["event"]["url"], "https://youtu.be/TESTVID0001");
+    assert_eq!(hist["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(hist["entries"][0]["url"], "https://youtu.be/TESTVID0001");
+    assert_eq!(hist["entries"][0]["playback_status"], "failed");
+    assert!(!app.opened_file.exists());
+}
+
+#[tokio::test]
+async fn yama_numeric_failure_import_recovers_original_url_without_navigation() {
+    let seed = format!("{SEED_LOG}{YAMA_NUMERIC_FAILURE}");
+    let app = TestApp::spawn("yama-numeric-import", &seed).await;
+    let token = app.csrf_token().await;
+    let response = app.http
+        .post(format!("http://127.0.0.1:{}/api/history/import", app.port))
+        .header("X-CSRF-Token", token).send().await.unwrap();
+    assert!(response.status().is_success());
+    let imported: Value = response.json().await.unwrap();
+    assert_eq!(imported["added"], 1);
+    let hist = app.history().await;
+    assert_eq!(hist["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(hist["entries"][0]["url"], "https://youtu.be/TESTVID0001");
+    assert_eq!(hist["entries"][0]["playback_status"], "failed");
+    assert!(!app.opened_file.exists(), "past import must not navigate");
+}
+
+#[tokio::test]
+async fn yama_numeric_failure_preserves_ambiguity_guard() {
+    let mut app = TestApp::spawn("yama-numeric-ambiguous", SEED_LOG).await;
+    app.connect_ws().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    app.append_log(concat!(
+        "2026.12.15 00:00:01 Error - [YamaStream] [1] Video error: 500.\n",
+        "2026.12.15 00:00:02 Log - [AVProVideo] Opening https://youtu.be/TESTVID0001\n",
+        "2026.12.15 00:00:03 Log - [AVProVideo] Opening https://youtu.be/TESTVID0002\n",
+        "2026.12.15 00:00:04 Error - [YamaStream] [1] Video error: 500.\n",
+        "2026.12.15 00:00:05 Log - Synthetic event boundary.\n",
+    ));
+    let data = app.drain_ws(Duration::from_secs(2)).await;
+    assert!(data.iter().any(|v| is_url_event(v, "https://youtu.be/TESTVID0002")));
+    assert!(data.iter().any(|v| v["kind"] == "snapshot" && v["result"] == "ambiguous"), "{data:?}");
+    assert!(!data.iter().any(|v| v["kind"] == "playback_fallback"), "{data:?}");
+    assert!(!app.opened_file.exists());
+}
+
+#[tokio::test]
+async fn yama_numeric_failure_respects_expiry_and_catch_up() {
+    let mut app = TestApp::spawn("yama-numeric-age", SEED_LOG).await;
+    app.connect_ws().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    app.append_log(concat!(
+        "2026.12.15 00:00:01 Log - [AVProVideo] Opening https://youtu.be/TESTVID0001\n",
+        "2026.12.15 00:01:02 Error - [YamaStream] [1] Video error: 500.\n",
+        "2026.12.15 00:01:03 Log - Synthetic event boundary.\n",
+    ));
+    let data = app.drain_ws(Duration::from_secs(2)).await;
+    assert!(data.iter().any(|v| is_url_event(v, "https://youtu.be/TESTVID0001")));
+    assert!(!data.iter().any(|v| v["kind"] == "playback_fallback" || is_status(v, "failed")));
+    assert_eq!(app.history().await["entries"][0]["playback_status"], "loading");
+    assert!(app.cursor_file().is_file());
+    app.stop();
+    let stamp = now_log_timestamp();
+    app.append_log(&format!(
+        "{stamp} Log - [AVProVideo] Opening https://youtu.be/TESTVID0002\n\
+         {stamp} Error - [YamaStream] [1] Video error: 500.\n\
+         {stamp} Log - Synthetic event boundary.\n",
+    ));
+    app.restart().await;
+    app.connect_ws().await;
+    let hist = app.wait_history(Duration::from_secs(5), |h| {
+        h["entries"].as_array().is_some_and(|entries|
+            entries.iter().any(|entry| entry["url"] == "https://youtu.be/TESTVID0002"))
+    }).await;
+    let entry = hist["entries"].as_array().unwrap().iter()
+        .find(|entry| entry["url"] == "https://youtu.be/TESTVID0002").unwrap();
+    assert_eq!(entry["playback_status"], "unknown");
+    let data = app.drain_ws(Duration::from_secs(2)).await;
+    assert!(!data.iter().any(|v| v["kind"] == "playback_fallback"));
+    assert!(!app.opened_file.exists(), "expired and catch-up errors must not navigate");
+}
+
 #[tokio::test]
 async fn opt_in_opens_a_confirmed_success_once_and_keeps_failure_fallback() {
     let mut app = TestApp::spawn("open-on-success", SEED_LOG).await;

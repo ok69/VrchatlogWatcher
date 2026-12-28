@@ -1,0 +1,26 @@
+:root {color-scheme:dark; font-family:"Segoe UI","Yu Gothic UI",sans-serif; font-size:18px; color:#f1f5f9; background:#111923;}
+* {box-sizing:border-box;}
+body {margin:0; overflow-wrap:break-word;}
+main {max-width:780px; margin:0 auto; padding:16px; display:grid; gap:16px;}
+h1,p {margin:0;}
+h1 {font-size:1.45rem; line-height:1.25;}
+.eyebrow,.hint {color:#b7c7d9; font-size:.85rem; line-height:1.5;}
+.eyebrow {margin-bottom:8px; color:#6ed6ec;}
+#notice {padding:12px; border-left:4px solid #6ed6ec; background:#1b2a38; min-block-size:48px; overflow-wrap:anywhere;}
+.actions {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,244px),1fr)); gap:12px;}
+.card {min-width:0; border:1px solid #3a5064; border-radius:12px; padding:12px; background:#1b2835; display:grid; gap:8px;}
+.primary {min-block-size:64px; font-size:1.15rem; color:#071e28; background:#6ed6ec; border-color:#6ed6ec;}
+.state {font-size:.86rem; line-height:1.5; overflow-wrap:anywhere;}
+button,select,summary,.check {min-block-size:48px; min-inline-size:48px; font:inherit;}
+button,select {width:100%; background:#253748; color:#f1f5f9; border:1px solid #5f8197; border-radius:8px; padding:10px 12px;}
+button {cursor:pointer;}
+button:disabled,select:disabled {opacity:.54;cursor:default;}
+button:not(:disabled):hover {filter:brightness(1.15);}
+:where(button,select,summary,input):focus-visible {outline:3px solid #ffcf71; outline-offset:3px;}
+details {padding:12px; border:1px solid #3a5064; border-radius:12px;}
+summary {cursor:pointer; padding:10px 4px; font-weight:600;}
+details[open] > :not(summary) {margin-top:12px;}
+.fields {display:grid;gap:8px;min-width:0;}
+.fields label {font-size:.9rem;margin-top:4px;}
+.check {display:flex;align-items:center;gap:8px;line-height:1.4;}
+.check input {width:24px;height:24px;flex:none;}

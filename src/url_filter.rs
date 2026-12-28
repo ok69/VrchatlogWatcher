@@ -27,6 +27,7 @@ pub fn detect_playback_outcome(line: &str) -> Option<PlaybackOutcome> {
         || line.contains("_TvVideoPlayerError")
         || line.contains("There was a `PlayerError` error in the video.")
         || line.contains("Emit event of video error")
+        || is_yama_numeric_playback_error(line)
     {
         return Some(PlaybackOutcome::Failed);
     }
@@ -41,6 +42,35 @@ pub fn detect_playback_outcome(line: &str) -> Option<PlaybackOutcome> {
         return Some(PlaybackOutcome::Succeeded);
     }
     None
+}
+
+// YamaPlayer logs a numeric playback error as a distinct message. Keep the
+// initial support to the fixture-confirmed numeric form, not arbitrary mentions
+// of "Video error" or resolver diagnostics.
+fn is_yama_numeric_playback_error(line: &str) -> bool {
+    if !line.contains("[YamaStream] [") {
+        return false;
+    }
+    let message = if let Some((_, body)) = line.split_once(" - ") {
+        if crate::history_store::parse_vrchat_timestamp(line).is_none() {
+            return false;
+        }
+        body.trim_start()
+    } else {
+        line.trim_start()
+    };
+    let Some(rest) = message.strip_prefix("[YamaStream] [") else {
+        return false;
+    };
+    let Some((key, code)) = rest.split_once("] Video error: ") else {
+        return false;
+    };
+    let code = code.trim_end();
+    let code = code.strip_suffix('.').unwrap_or(code);
+    !key.is_empty()
+        && !key.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !code.is_empty()
+        && code.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn resolved_destination(line: &str) -> Option<&str> {
@@ -459,6 +489,28 @@ mod tests {
             detect_playback_outcome("2026.12.14 06:59:16 Error - [AVProVideo] No MediaReference specified"),
             None
         );
+    }
+
+    #[test]
+    fn yama_numeric_error_requires_exact_player_message() {
+        for line in [
+            "[YamaStream] [1] Video error: 500.",
+            "2026.12.15 00:00:04 Debug  -  [YamaStream] [Player] Video error: 501",
+        ] {
+            assert_eq!(detect_playback_outcome(line), Some(PlaybackOutcome::Failed), "{line}");
+        }
+        for line in [
+            "[Other] [1] Video error: 500.",
+            "2026.12.15 00:00:04 Debug - [Other] saw [YamaStream] [1] Video error: 500.",
+            "[Other] - [YamaStream] [1] Video error: 500.",
+            "[YamaStream] [] Video error: 500.",
+            "[YamaStream] [bad key] Video error: 500.",
+            "[YamaStream] [1] Video error: ",
+            "[YamaStream] [1] Video error: not numeric.",
+            "[YamaStream] Resolve youtube url: https://youtu.be/TESTVID0001",
+        ] {
+            assert_eq!(detect_playback_outcome(line), None, "{line}");
+        }
     }
 
     #[test]
